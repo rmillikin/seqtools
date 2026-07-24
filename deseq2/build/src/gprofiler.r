@@ -7,9 +7,14 @@ library(devEMF)
 library(ggrepel)
 library(tidyr)
 library(rrvgo)
-library(org.Dr.eg.db)
-library("org.Hs.eg.db")
+library(GO.db)
+library(jsonlite)
 library(tibble)
+# Deliberately not library(org.Dr.eg.db)/library(org.Hs.eg.db) here:
+# calculateSimMatrix()/reduceSimMatrix() take the OrgDb package name as a
+# string and load it internally, so no explicit library() call is needed --
+# and hardcoding just these two would defeat the point of the orgdb lookup
+# below, which supports any organism listed in organism_orgdb_map.txt.
 
 # Define the command-line options
 option_list <- list(
@@ -66,12 +71,21 @@ option_list <- list(
   ),
   make_option(c("--color1"),
     type = "character", default = "blue",
-    help = "Bar color for file1 in the bar plots (file2, when given, is always red).",
+    help = "Unused now that bar color encodes -log10(p.adj) significance instead of
+                file1/file2 identity; kept for backwards-compatible option parsing.",
     metavar = "character"
   ),
   make_option(c("--label1"),
     type = "character", default = "R",
     help = "Legend label for file1 in the bar plots (file2, when given, is always labeled NR).",
+    metavar = "character"
+  ),
+  make_option(c("--ontologies"),
+    type = "character", default = "BP",
+    help = "Comma-separated GO ontologies to run rrvgo reduction over: BP, MF, CC,
+                or any combination (e.g. 'BP,MF,CC'). Default 'BP'. Semantic similarity
+                (and so rrvgo clustering) is only meaningful within one ontology at a
+                time, so each requested ontology is reduced separately.",
     metavar = "character"
   )
 )
@@ -80,9 +94,61 @@ option_list <- list(
 opt_parser <- OptionParser(option_list = option_list)
 opt <- parse_args(opt_parser)
 
+# Look up the Bioconductor OrgDb package matching --organism (a gProfiler
+# species code or custom GMT token) from a shared mapping file, instead of
+# hardcoding one. This used to hardcode orgdb = "org.Dr.eg.db" in the
+# calculateSimMatrix/reduceSimMatrix calls below regardless of --organism,
+# so e.g. running with --organism hsapiens would still (incorrectly) use
+# zebrafish annotations for the rrvgo similarity/reduction step. Same
+# design as scRNAseq_downstream's data/organism_orgdb_map.txt; add a row
+# here (and install the matching Bioconductor package) for a new organism.
+#
+# Resolved relative to this script's own location (not getwd()), since
+# this script has no "always run from repo root" convention -- it's
+# invoked via --flags from wherever, including as a Docker ENTRYPOINT.
+get_script_dir <- function() {
+  cmd_args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", cmd_args, value = TRUE)
+  if (length(file_arg) == 1) {
+    return(dirname(normalizePath(sub("^--file=", "", file_arg))))
+  }
+  getwd()
+}
+organism_map_file <- file.path(get_script_dir(), "organism_orgdb_map.txt")
+organism_map <- read.table(organism_map_file, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+orgdb_match <- organism_map$orgdb[organism_map$organism == opt$organism]
+if (length(orgdb_match) == 0) {
+  stop(paste0(
+    "No orgdb mapping found for organism '", opt$organism, "' in ", organism_map_file, ".\n",
+    "Add a row mapping this organism/gmt-id to its Bioconductor OrgDb package name ",
+    "(e.g. 'org.Hs.eg.db') before running rrvgo term reduction."
+  ))
+}
+orgdb <- orgdb_match[1]
+cat("Using orgdb:", orgdb, "for organism:", opt$organism, "\n")
+
+# Which GO ontologies to run rrvgo reduction over (see --ontologies help above).
+ontologies_raw <- opt$ontologies
+if (is.null(ontologies_raw) || !nzchar(ontologies_raw)) {
+  ontologies <- "BP"
+} else {
+  ontologies <- toupper(trimws(strsplit(ontologies_raw, ",")[[1]]))
+}
+invalid_ontologies <- setdiff(ontologies, c("BP", "MF", "CC"))
+if (length(invalid_ontologies) > 0) {
+  stop(paste0(
+    "Invalid value(s) in --ontologies: ", paste(invalid_ontologies, collapse = ", "),
+    ". Must be one or more of BP, MF, CC (comma-separated)."
+  ))
+}
+cat("Reducing GO terms for ontologies:", paste(ontologies, collapse = ", "), "\n")
+
 # run gProfiler enrichment + rrvgo term reduction for one gene-list file.
 # returns list(bar_data, reduced) with un-signed (positive) scores;
 # sign for the diverging plot is applied later, when combining file1/file2.
+# Also writes, per file: raw + reduced CSVs (as before), plus
+# _reduced_grouping.csv, _reduced_hierarchy.json, _reduced_excluded.csv, and
+# one _reduced_treemap_<ontology>.pdf per ontology with data.
 run_gprofiler_analysis <- function(gene_file, output_file_name) {
   # read the gene list (header col = 'genes')
   if (opt$genes_only == TRUE) {
@@ -173,8 +239,14 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
   ############### bar plot data ################
   bar_data <- flattened_results[, c("term_id", "term_name", "p.adj")]
   # add neg.log.adj.p
-  bar_data$neg.log.adj.pvalue <- -log(bar_data$p.adj)
-  # subset significant ones
+  # log10, not natural log: the combined plots below label this axis
+  # "log10(p.adj) NR / -log10(p.adj) R", and the rrvgo score further down
+  # is also -log10(p.adj) -- using natural log here (the previous behavior)
+  # made the same term's bar height inconsistent between the raw and
+  # rrvgo-reduced plots (e.g. ~15 vs ~6.5 for the same p-value) even though
+  # both claim to be on a log10 scale.
+  bar_data$neg.log.adj.pvalue <- -log10(bar_data$p.adj)
+  # subset significant ones (p.adj <= ~0.05, since -log10(0.05) = 1.301)
   bar_data <- subset(bar_data, neg.log.adj.pvalue >= 1.3)
 
   # Remove "GOBP" prefix and split term names by "_" and take the last 3 parts
@@ -191,79 +263,301 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
     dplyr::slice(which.max(neg.log.adj.pvalue)) %>%
     dplyr::ungroup()
 
-  ############### reduce similar go terms via rrvgo ################
-  go_results <- bar_data
-  sim_matrix <- calculateSimMatrix(
-    go_results$term_id,
-    orgdb    = "org.Dr.eg.db",
-    ont      = "BP", # or "MF", "CC"
-    method   = "Rel" # Relevance similarity — generally recommended
-  )
-  scores <- setNames(-log10(go_results$p.adj), go_results$term_id)
+  ############### reduce similar GO terms via rrvgo (multi-ontology) ################
+  # bar_data already has term_id, term_name, p.adj, and is already filtered to
+  # significant terms -- reuse it directly instead of re-deriving a parallel
+  # frame.
+  rrvgo_input <- bar_data
 
-  # rrvgo's reduceSimMatrix clusters terms via hclust, which requires at
-  # least 2 terms. With too few significant terms (or terms calculateSimMatrix
-  # couldn't map in orgdb), there's nothing to reduce -- pass the term(s)
-  # through as-is instead of clustering.
-  # calculateSimMatrix returns a scalar NA (not NULL, not a 0-row matrix)
-  # when none of the terms could be mapped in orgdb, so nrow()/rownames()
-  # aren't safe to call on it directly.
-  has_sim_matrix <- !is.null(sim_matrix) && !is.null(dim(sim_matrix))
-  n_mapped_terms <- if (has_sim_matrix) nrow(sim_matrix) else 0
-  if (n_mapped_terms < 2) {
-    message(
-      "Only ", n_mapped_terms, " term(s) available for rrvgo reduction -- ",
-      "skipping clustering for ", gene_file
-    )
-    # rownames() of a 0-row matrix can itself be NULL rather than
-    # character(0); as.character(NULL) normalizes it so the "go" column
-    # below doesn't get silently dropped from the data.frame.
-    mapped_ids <- if (has_sim_matrix) as.character(rownames(sim_matrix)) else character(0)
-    mapped_names <- go_results$term_name[match(mapped_ids, go_results$term_id)]
-    reduced <- data.frame(
-      go = mapped_ids,
-      term = mapped_names,
-      parentTerm = mapped_names,
-      score = scores[mapped_ids],
-      stringsAsFactors = FALSE
-    )
+  # Every term dropped from rrvgo reduction, and why, accumulates here and
+  # gets written to _reduced_excluded.csv -- so "why is term X in the raw
+  # CSV but missing from the reduced ones" is answered by a file in the
+  # output directory, not just a console message.
+  excluded_terms <- data.frame(
+    term_id = character(0), term_name = character(0),
+    p.adj = numeric(0), ontology = character(0), reason = character(0),
+    stringsAsFactors = FALSE
+  )
+  reduced <- data.frame(
+    go = character(0), term = character(0), parentTerm = character(0),
+    score = numeric(0), ontology = character(0), stringsAsFactors = FALSE
+  )
+
+  if (nrow(rrvgo_input) == 0) {
+    cat("No terms pass the rrvgo significance threshold for:", gene_file, "\n")
   } else {
-    reduced <- reduceSimMatrix(
-      sim_matrix,
-      scores,
-      threshold = 0.7, # similarity cutoff; 0.7 = moderately aggressive collapsing
-      orgdb     = "org.Dr.eg.db"
-    )
+    # Semantic similarity (and so rrvgo clustering) is only meaningful
+    # within a single GO ontology, so classify each term and restrict to
+    # the ontologies requested via --ontologies (default "BP"). Terms
+    # whose ontology can't be resolved at all (obsolete/merged/too-new GO
+    # IDs not yet in the installed GO.db) can't be reduced regardless of
+    # config -- they remain visible in the raw, unreduced output.
+    rrvgo_input$ontology <- AnnotationDbi::Ontology(rrvgo_input$term_id)
+
+    unclassified <- rrvgo_input[is.na(rrvgo_input$ontology), c("term_id", "term_name", "p.adj", "ontology")]
+    if (nrow(unclassified) > 0) {
+      unclassified$reason <- "no resolvable GO ontology (obsolete/merged/too-new GO ID not in installed GO.db)"
+      excluded_terms <- bind_rows(excluded_terms, unclassified)
+      message(
+        nrow(unclassified), " term(s) have no resolvable GO ontology (obsolete/",
+        "merged ID?) and are excluded from rrvgo reduction for ", gene_file
+      )
+    }
+
+    not_requested <- rrvgo_input[
+      !is.na(rrvgo_input$ontology) & !(rrvgo_input$ontology %in% ontologies),
+      c("term_id", "term_name", "p.adj", "ontology")
+    ]
+    if (nrow(not_requested) > 0) {
+      not_requested$reason <- paste0(
+        "ontology '", not_requested$ontology, "' not in configured ontologies (",
+        paste(ontologies, collapse = ", "), ")"
+      )
+      excluded_terms <- bind_rows(excluded_terms, not_requested)
+    }
+
+    rrvgo_input <- rrvgo_input[rrvgo_input$ontology %in% ontologies, ]
+
+    if (nrow(rrvgo_input) == 0) {
+      cat(
+        "No terms in the configured ontologies (", paste(ontologies, collapse = ", "),
+        ") for:", gene_file, "\n"
+      )
+    } else {
+      # run calculateSimMatrix/reduceSimMatrix separately per ontology,
+      # then stack the results together with an `ontology` column.
+      reduced_by_ontology <- lapply(intersect(ontologies, unique(rrvgo_input$ontology)), function(ont_i) {
+        sub <- rrvgo_input[rrvgo_input$ontology == ont_i, ]
+        candidate_ids <- unique(sub$term_id)
+
+        sim_matrix <- calculateSimMatrix(
+          sub$term_id,
+          orgdb  = orgdb,
+          ont    = ont_i,
+          method = "Rel" # Relevance similarity -- generally recommended
+        )
+        scores <- setNames(-log10(sub$p.adj), sub$term_id)
+
+        # reduceSimMatrix clusters terms via hclust, which needs >= 2 terms.
+        # With too few significant terms in this ontology (or terms
+        # calculateSimMatrix couldn't map in orgdb), there's nothing to
+        # cluster -- pass what's mappable through unreduced instead.
+        #
+        # calculateSimMatrix's last internal step is `m[!out, !out]`: when
+        # exactly one term survives its internal orgdb/ancestor filtering,
+        # that's a 1x1 matrix subset, and R's default drop=TRUE indexing
+        # silently collapses it to a bare scalar -- losing the dimnames
+        # that would normally identify which term it was. A scalar NA
+        # means truly zero terms mapped; a non-NA scalar means exactly one
+        # term mapped. With a single candidate term there's no ambiguity
+        # about which one; with several, re-check each individually
+        # (cheap: GOSemSim caches the IC data) to find which one(s)
+        # actually mapped.
+        has_matrix <- !is.null(dim(sim_matrix))
+        if (has_matrix) {
+          n_mapped_terms <- nrow(sim_matrix)
+          mapped_ids <- rownames(sim_matrix)
+        } else if (is.na(sim_matrix)) {
+          n_mapped_terms <- 0
+          mapped_ids <- character(0)
+        } else {
+          if (length(candidate_ids) == 1) {
+            mapped_ids <- candidate_ids
+          } else {
+            mapped_ids <- Filter(function(id) {
+              !is.na(suppressWarnings(calculateSimMatrix(
+                id,
+                orgdb = orgdb, ont = ont_i, method = "Rel"
+              )))
+            }, candidate_ids)
+          }
+          n_mapped_terms <- length(mapped_ids)
+        }
+
+        if (n_mapped_terms < 2) {
+          message(
+            "Only ", n_mapped_terms, " ", ont_i, " term(s) available for rrvgo ",
+            "reduction -- skipping clustering for ", gene_file
+          )
+          mapped_ids <- as.character(mapped_ids)
+          mapped_names <- sub$term_name[match(mapped_ids, sub$term_id)]
+          reduced_i <- data.frame(
+            go = mapped_ids,
+            term = mapped_names,
+            parentTerm = mapped_names,
+            score = scores[mapped_ids],
+            stringsAsFactors = FALSE
+          )
+        } else {
+          reduced_i <- reduceSimMatrix(
+            sim_matrix,
+            scores,
+            threshold = 0.7, # similarity cutoff; 0.7 = moderately aggressive collapsing
+            orgdb     = orgdb
+          )
+        }
+        # rep(), not a bare scalar: reduced_i can have 0 rows (e.g. the
+        # ontology's only term(s) weren't found in orgdb at all), and
+        # data.frame's `$<-` refuses to recycle a length-1 value onto a
+        # 0-row data.frame.
+        reduced_i$ontology <- rep(ont_i, nrow(reduced_i))
+
+        # candidate_ids minus mapped_ids: terms with a valid, configured
+        # ontology that calculateSimMatrix still couldn't map in orgdb.
+        not_found_ids <- setdiff(candidate_ids, mapped_ids)
+        excluded_i <- if (length(not_found_ids) > 0) {
+          data.frame(
+            term_id = not_found_ids,
+            term_name = sub$term_name[match(not_found_ids, sub$term_id)],
+            p.adj = sub$p.adj[match(not_found_ids, sub$term_id)],
+            ontology = ont_i,
+            reason = paste0("not found in orgdb (", orgdb, ") for ontology ", ont_i),
+            stringsAsFactors = FALSE
+          )
+        } else {
+          data.frame(
+            term_id = character(0), term_name = character(0),
+            p.adj = numeric(0), ontology = character(0), reason = character(0),
+            stringsAsFactors = FALSE
+          )
+        }
+
+        list(reduced = reduced_i, excluded = excluded_i)
+      })
+      # bind_rows, not rbind: the <2-mapped-terms passthrough branch above
+      # produces fewer columns (go/term/parentTerm/score/ontology) than a
+      # real reduceSimMatrix() result (which also has cluster/parent/size/
+      # termUniqueness/etc), so different ontologies in this list can have
+      # different column sets. bind_rows aligns by name and fills the rest
+      # with NA; base rbind would error on the column mismatch.
+      reduced <- bind_rows(lapply(reduced_by_ontology, `[[`, "reduced"))
+      reduced <- as.data.frame(reduced)
+      rownames(reduced) <- NULL
+      excluded_terms <- bind_rows(excluded_terms, lapply(reduced_by_ontology, `[[`, "excluded"))
+    }
   }
 
-  print(head(reduced[, c("go", "term", "parentTerm", "score")]))
+  print(head(reduced[, c("ontology", "go", "term", "parentTerm", "score")]))
 
-  # write out reduced terms
+  # full per-term detail (every significant term, its ontology, its
+  # cluster's parent, and its own individual, untouched score) -- this is
+  # also the file to consult if you want to see exactly which terms were
+  # grouped under a given parent, row by row.
   write.csv(reduced, file.path(
     opt$output_dir,
     paste0(output_file_name, "_reduced.csv")
   ), row.names = FALSE)
 
-  # Keep only the term with lowest p-value (highest score) for duplicates
-  reduced <- reduced %>%
-    dplyr::group_by(term) %>%
-    dplyr::slice(which.max(score)) %>%
-    dplyr::ungroup()
+  if (nrow(reduced) > 0) {
+    # one row per (ontology, parent cluster), listing its member (child)
+    # terms -- a more direct answer to "what got grouped under this
+    # parent" than scanning the full _reduced.csv for matching rows.
+    grouping_summary <- reduced %>%
+      dplyr::group_by(ontology, parentTerm) %>%
+      dplyr::summarise(
+        score = max(score),
+        n_terms = dplyr::n(),
+        member_terms = paste(term, collapse = "; "),
+        .groups = "drop"
+      ) %>%
+      dplyr::arrange(ontology, dplyr::desc(score))
+    write.csv(grouping_summary, file.path(
+      opt$output_dir,
+      paste0(output_file_name, "_reduced_grouping.csv")
+    ), row.names = FALSE)
 
-  list(bar_data = as.data.frame(bardata1), reduced = as.data.frame(reduced))
+    # hierarchical JSON view of the same data as _reduced.csv: ontology ->
+    # parent cluster -> member terms, nested so a JSON viewer/editor's
+    # fold/outline view shows parent-child structure directly, without
+    # needing to filter or sort a spreadsheet (or squint at a busy
+    # treemap) to see what's grouped under what.
+    hierarchy <- lapply(split(reduced, reduced$ontology), function(ont_df) {
+      clusters <- lapply(split(ont_df, ont_df$parentTerm), function(cluster_df) {
+        cluster_df <- cluster_df[order(-cluster_df$score), ]
+        is_parent_row <- cluster_df$term == cluster_df$parentTerm
+        parent_go <- if (any(is_parent_row)) cluster_df$go[which(is_parent_row)[1]] else NA
+        list(
+          parentTerm = cluster_df$parentTerm[1],
+          parent_go = parent_go,
+          score = max(cluster_df$score),
+          n_terms = nrow(cluster_df),
+          terms = lapply(seq_len(nrow(cluster_df)), function(i) {
+            list(
+              go = cluster_df$go[i],
+              term = cluster_df$term[i],
+              score = cluster_df$score[i],
+              is_parent = isTRUE(cluster_df$term[i] == cluster_df$parentTerm[i])
+            )
+          })
+        )
+      })
+      # most significant cluster first, within each ontology
+      clusters[order(-vapply(clusters, function(c) c$score, numeric(1)))]
+    })
+    write(
+      jsonlite::toJSON(hierarchy, pretty = TRUE, auto_unbox = TRUE, na = "null"),
+      file.path(opt$output_dir, paste0(output_file_name, "_reduced_hierarchy.json"))
+    )
+
+    # treemap: rrvgo's own visualization for how terms were grouped -- each
+    # parent cluster is a labeled region, subdivided into its member
+    # (child) terms, sized by score. A visual complement to
+    # _reduced_grouping.csv above. One per ontology, since treemapPlot
+    # doesn't facet.
+    for (ont_i in unique(reduced$ontology)) {
+      nd3 <- file.path(opt$output_dir, paste0(output_file_name, "_reduced_treemap_", ont_i, ".pdf"))
+      pdf(file = nd3, height = 8.5, width = 11)
+      treemapPlot(reduced[reduced$ontology == ont_i, ], title = paste0(opt$title, " (", ont_i, ")"))
+      dev.off()
+    }
+  }
+
+  # answers "why is term X in the raw CSV but missing from the reduced
+  # ones" without needing to have captured this run's console output.
+  if (nrow(excluded_terms) > 0) {
+    write.csv(excluded_terms, file.path(
+      opt$output_dir,
+      paste0(output_file_name, "_reduced_excluded.csv")
+    ), row.names = FALSE)
+    cat(nrow(excluded_terms), "term(s) excluded from rrvgo reduction; see",
+        paste0(output_file_name, "_reduced_excluded.csv\n"))
+  }
+
+  # Keep only the highest-scoring row per (ontology, parent cluster) for
+  # the combined diverging plot -- a term absorbed into a more significant
+  # parent no longer gets its own bar there.
+  reduced_for_plot <- if (nrow(reduced) > 0) {
+    reduced %>%
+      dplyr::group_by(ontology, parentTerm) %>%
+      dplyr::slice(which.max(score)) %>%
+      dplyr::ungroup()
+  } else {
+    reduced
+  }
+
+  list(bar_data = as.data.frame(bardata1), reduced = as.data.frame(reduced_for_plot))
 }
 
-# apply a sign to a file's scores, keeping only the columns needed for plotting
+# apply a sign to a file's scores, keeping only the columns needed for
+# plotting. `score` gets the sign (for bar position/direction: file1 right,
+# file2 left); `significance` stays unsigned (for bar fill color) so the
+# same blue->red gradient represents "how significant" on both sides of
+# the diverging plot, while position alone -- not color -- shows which
+# file a term came from.
 signed_bar_data <- function(bar_data, sign) {
   data.frame(
     term_name = bar_data$term_name,
-    score = sign * bar_data$neg.log.adj.pvalue
+    score = sign * bar_data$neg.log.adj.pvalue,
+    significance = bar_data$neg.log.adj.pvalue
   )
 }
 signed_reduced <- function(reduced, sign) {
   data.frame(
     term = reduced$term,
-    score = sign * reduced$score
+    parentTerm = reduced$parentTerm,
+    ontology = reduced$ontology,
+    score = sign * reduced$score,
+    significance = reduced$score
   )
 }
 
@@ -303,30 +597,29 @@ combined_reduced$file <- rep("file1", nrow(combined_reduced))
 if (!is.null(results2)) {
   bar2 <- signed_bar_data(results2$bar_data, -1)
   bar2$file <- rep("file2", nrow(bar2))
-  combined_bar <- rbind(combined_bar, bar2)
+  combined_bar <- bind_rows(combined_bar, bar2)
 
   reduced2 <- signed_reduced(results2$reduced, -1)
   reduced2$file <- rep("file2", nrow(reduced2))
-  combined_reduced <- rbind(combined_reduced, reduced2)
+  combined_reduced <- bind_rows(combined_reduced, reduced2)
 }
 
 # order file1/file2 rows together now that both are present, so file1 lands on top
 combined_bar <- order_terms_by_file(combined_bar, "term_name")
-combined_reduced <- order_terms_by_file(combined_reduced, "term")
+combined_reduced <- order_terms_by_file(combined_reduced, "parentTerm")
 
 print(combined_reduced)
-# plot: full GO term bar plot
-p1 <- ggplot(combined_bar, aes(x = term_name, y = score, fill = file)) +
+# plot: full GO term bar plot. Position (left/right of zero) shows which
+# file a term came from (the axis label spells this out); fill color is a
+# continuous -log10(p.adj) gradient showing significance on both sides --
+# not a file1/file2 identity color, since position already carries that.
+p1 <- ggplot(combined_bar, aes(x = term_name, y = score, fill = significance)) +
   geom_col(position = "identity") +
   theme_minimal() +
-  # scale_fill_gradientn(colours = colorRampPalette(c("blue", "red"))(100)) +
-  scale_fill_manual(
-    values = c("file1" = opt$color1, "file2" = "red"),
-    labels = c("file1" = opt$label1, "file2" = "NR")
-  ) +
+  scale_fill_gradientn(colours = colorRampPalette(c("blue", "red"))(100)) +
   labs(
     title = opt$title, x = "Term",
-    y = "log10(p.adj) NR / -log10(p.adj) R", fill = NULL
+    y = "log10(p.adj) NR / -log10(p.adj) R", fill = "-log10(p.adj)"
   ) +
   coord_flip()
 
@@ -336,19 +629,18 @@ pdf(file = nd, height = 11, width = 8.5)
 print(p1)
 dev.off()
 
-# plot: rrvgo-reduced GO term bar plot
-p2 <- ggplot(combined_reduced, aes(x = term, y = score, fill = file)) +
+# plot: rrvgo-reduced GO term bar plot, one panel per ontology (BP/MF/CC,
+# per --ontologies). Same position/color scheme as p1 above.
+p2 <- ggplot(combined_reduced, aes(x = parentTerm, y = score, fill = significance)) +
   geom_col(position = "identity") +
   theme_minimal() +
-  scale_fill_manual(
-    values = c("file1" = opt$color1, "file2" = "red"),
-    labels = c("file1" = opt$label1, "file2" = "NR")
-  ) +
+  scale_fill_gradientn(colours = colorRampPalette(c("blue", "red"))(100)) +
   labs(
-    title = opt$title, x = "Term",
-    y = "log10(p.adj) NR / -log10(p.adj) R", fill = NULL
+    title = opt$title, x = "Term (parent)",
+    y = "log10(p.adj) NR / -log10(p.adj) R", fill = "-log10(p.adj)"
   ) +
-  coord_flip()
+  coord_flip() +
+  facet_wrap(~ontology, scales = "free_y", ncol = 1)
 
 # make pdf
 nd <- file.path(opt$output_dir, paste0(output_file_name, "_combined_barplot_reduced.pdf"))
