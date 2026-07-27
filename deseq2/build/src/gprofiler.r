@@ -164,14 +164,21 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
     data$gene <- tolower(data$gene)
   }
   # filter
+  # Three-way branch, not just is.null(lfc)-vs-not: sign(NULL) errors with
+  # "non-numeric argument to mathematical function", so --padj given without
+  # --lfc (a legitimate combination -- filter by significance only, no fold-
+  # change threshold) crashed the script before this filtered-by-padj-only
+  # branch existed. Matches scRNAseq_downstream's gprofiler.r.
   if (is.null(opt$lfc) && is.null(opt$padj)) {
     print("using all genes")
-  } else {
+  } else if (!is.null(opt$lfc)) {
     if (sign(opt$lfc) == 1) {
       data <- subset(data, log2FoldChange >= opt$lfc & padj < opt$padj)
     } else if (sign(opt$lfc) == -1) {
       data <- subset(data, log2FoldChange <= opt$lfc & padj < opt$padj)
     }
+  } else {
+    data <- subset(data, padj < opt$padj)
   }
 
   # check for empty dataframe
