@@ -249,13 +249,23 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
   # subset significant ones (p.adj <= ~0.05, since -log10(0.05) = 1.301)
   bar_data <- subset(bar_data, neg.log.adj.pvalue >= 1.3)
 
-  # Remove "GOBP" prefix and split term names by "_" and take the last 3 parts
+  # Shortening to the last 3 underscore-separated words only makes sense for
+  # MSigDB-style GOBP_-prefixed names (e.g. GOBP_POSITIVE_REGULATION_OF_
+  # APOPTOTIC_PROCESS is long enough that the full name doesn't fit as an
+  # axis label). Other sources -- including custom GMTs whose term names
+  # happen to use underscores but were never GOBP_-prefixed -- get mangled
+  # by the same truncation (e.g. positive_regulation_of_apoptotic_process
+  # becomes the unreadable fragment of_apoptotic_process), so only terms
+  # that actually had the prefix get shortened; everything else keeps its
+  # full name.
   bardata1 <- bar_data
-  bardata1$term_name <- gsub("^GOBP_", "", as.character(bardata1$term_name))
-  # bardata1$term_name <- sapply(strsplit(as.character(bardata1$term_name), "_"), function(x) {
-  #   last_parts <- tail(x, 3)
-  #   paste(last_parts, collapse = "_")
-  # })
+  is_msigdb_style <- grepl("^GOBP_", as.character(bardata1$term_name))
+  stripped_term_name <- gsub("^GOBP_", "", as.character(bardata1$term_name))
+  truncated_term_name <- sapply(strsplit(stripped_term_name, "_"), function(x) {
+    last_parts <- tail(x, 3)
+    paste(last_parts, collapse = "_")
+  })
+  bardata1$term_name <- ifelse(is_msigdb_style, truncated_term_name, stripped_term_name)
 
   # Keep only the term with lowest p-value (highest neg.log.adj.pvalue) for duplicates
   bardata1 <- bardata1 %>%
@@ -380,7 +390,19 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
             "reduction -- skipping clustering for ", gene_file
           )
           mapped_ids <- as.character(mapped_ids)
-          mapped_names <- sub$term_name[match(mapped_ids, sub$term_id)]
+
+          # reduceSimMatrix() names clusters from GO.db's space-separated
+          # term description (e.g. "positive regulation of apoptotic
+          # process"); look terms up the same way here so this skip-
+          # clustering fallback doesn't leak the source's underscored
+          # formatting (e.g. "heterotrimeric_G-protein_complex") into an
+          # otherwise consistently-formatted plot/table.
+          mapped_names <- AnnotationDbi::Term(mapped_ids)
+          missing_term <- is.na(mapped_names)
+          if (any(missing_term)) {
+            raw_names <- sub$term_name[match(mapped_ids, sub$term_id)]
+            mapped_names[missing_term] <- gsub("_", " ", raw_names[missing_term])
+          }
           reduced_i <- data.frame(
             go = mapped_ids,
             term = mapped_names,
@@ -587,6 +609,20 @@ if (!is.null(opt$file2)) {
   results2 <- run_gprofiler_analysis(opt$file2, output_file_name2)
 }
 
+# The combined/diverging outputs below represent both files at once (that's
+# the point of the diverging plot), so when file2 is given their filename
+# includes both dataset names rather than just file1's -- otherwise it
+# looks like file2's half of the comparison never got written, when really
+# it's already in this one plot.
+combined_output_file_name <- if (!is.null(opt$file2)) {
+  paste0(
+    tools::file_path_sans_ext(basename(opt$genes)), "_vs_",
+    tools::file_path_sans_ext(basename(opt$file2)), opt$output_name
+  )
+} else {
+  output_file_name
+}
+
 # combine scores for plotting: file1 stays positive (-log p.adj), file2 is
 # negated (log p.adj), so it lands on the opposite side of the bar plot.
 combined_bar <- signed_bar_data(results1$bar_data, 1)
@@ -624,7 +660,7 @@ p1 <- ggplot(combined_bar, aes(x = term_name, y = score, fill = significance)) +
   coord_flip()
 
 # make pdf
-nd <- file.path(opt$output_dir, paste0(output_file_name, "_combined_barplot.pdf"))
+nd <- file.path(opt$output_dir, paste0(combined_output_file_name, "_combined_barplot.pdf"))
 pdf(file = nd, height = 11, width = 8.5)
 print(p1)
 dev.off()
@@ -643,7 +679,7 @@ p2 <- ggplot(combined_reduced, aes(x = parentTerm, y = score, fill = significanc
   facet_wrap(~ontology, scales = "free_y", ncol = 1)
 
 # make pdf
-nd <- file.path(opt$output_dir, paste0(output_file_name, "_combined_barplot_reduced.pdf"))
+nd <- file.path(opt$output_dir, paste0(combined_output_file_name, "_combined_barplot_reduced.pdf"))
 pdf(file = nd, height = 11, width = 8.5)
 print(p2)
 dev.off()
