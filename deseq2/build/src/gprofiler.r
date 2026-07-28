@@ -94,6 +94,18 @@ option_list <- list(
 opt_parser <- OptionParser(option_list = option_list)
 opt <- parse_args(opt_parser)
 
+# Every run writes into its own output_gprofiler_<timestamp> subdirectory
+# under --output_dir, rather than --output_dir directly -- otherwise a
+# rerun silently overwrites the previous run's files under the same names.
+# Reassigning opt$output_dir itself (rather than introducing a separate
+# variable) means every existing opt$output_dir reference below --
+# including the final sessionInfo.txt/_options.txt writes -- picks up the
+# timestamped path automatically, with nothing else to change.
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+opt$output_dir <- file.path(opt$output_dir, paste0("output_gprofiler_", timestamp))
+dir.create(opt$output_dir, recursive = TRUE, showWarnings = FALSE)
+cat("Output directory:", opt$output_dir, "\n")
+
 # Look up the Bioconductor OrgDb package matching --organism (a gProfiler
 # species code or custom GMT token) from a shared mapping file, instead of
 # hardcoding one. This used to hardcode orgdb = "org.Dr.eg.db" in the
@@ -151,7 +163,12 @@ cat("Reducing GO terms for ontologies:", paste(ontologies, collapse = ", "), "\n
 # one _reduced_treemap_<ontology>.pdf per ontology with data.
 run_gprofiler_analysis <- function(gene_file, output_file_name) {
   # read the gene list (header col = 'genes')
-  if (opt$genes_only == TRUE) {
+  # --genes_only/--lower are declared type="character" (optparse), so a raw
+  # opt$x == TRUE comparison only matches the exact string "TRUE" -- "true",
+  # "T", "1" etc. silently evaluate to FALSE with no warning. as.logical()
+  # parses all of R's usual truthy spellings correctly; isTRUE() gives a
+  # safe FALSE default if the value is unparseable (NA) rather than erroring.
+  if (isTRUE(as.logical(opt$genes_only))) {
     data <- read.table(gene_file, header = FALSE, stringsAsFactors = FALSE)
     colnames(data) <- "gene"
   } else {
@@ -160,7 +177,7 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
   }
   print(colnames(data))
   # convert to lower
-  if (opt$lower == TRUE) {
+  if (isTRUE(as.logical(opt$lower))) {
     data$gene <- tolower(data$gene)
   }
   # filter
@@ -279,6 +296,22 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
     dplyr::group_by(term_name) %>%
     dplyr::slice(which.max(neg.log.adj.pvalue)) %>%
     dplyr::ungroup()
+
+  # raw (unreduced) bar plot for this file alone -- every significant term,
+  # one bar each. A per-file complement to the combined/diverging plot
+  # further down, which only ever shows file1 (and file2, if given)
+  # together, never a single file on its own.
+  p1 <- ggplot(bardata1, aes(x = reorder(term_name, neg.log.adj.pvalue), y = neg.log.adj.pvalue)) +
+    geom_col(aes(fill = neg.log.adj.pvalue), position = "identity") +
+    theme_minimal() +
+    scale_fill_gradientn(colours = colorRampPalette(c("blue", "red"))(100)) +
+    labs(title = opt$title, x = "Term", y = "-log10(adjusted P-value)") +
+    coord_flip()
+
+  nd1 <- file.path(opt$output_dir, paste0(output_file_name, "_barplot.pdf"))
+  pdf(file = nd1, height = 11, width = 8.5)
+  print(p1)
+  dev.off()
 
   ############### reduce similar GO terms via rrvgo (multi-ontology) ################
   # bar_data already has term_id, term_name, p.adj, and is already filtered to
@@ -564,6 +597,24 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
     reduced
   }
 
+  # rrvgo-reduced bar plot for this file alone, one panel per ontology --
+  # the per-file complement to p1 above, same relationship as the raw vs.
+  # reduced combined/diverging plots further down.
+  if (nrow(reduced_for_plot) > 0) {
+    p2 <- ggplot(reduced_for_plot, aes(x = reorder(parentTerm, score), y = score)) +
+      geom_col(aes(fill = score), position = "identity") +
+      theme_minimal() +
+      scale_fill_gradientn(colours = colorRampPalette(c("blue", "red"))(100)) +
+      labs(title = opt$title, x = "Term (parent)", y = "-log10(adjusted P-value)") +
+      coord_flip() +
+      facet_wrap(~ontology, scales = "free_y", ncol = 1)
+
+    nd2 <- file.path(opt$output_dir, paste0(output_file_name, "_reduced_barplot.pdf"))
+    pdf(file = nd2, height = 11, width = 8.5)
+    print(p2)
+    dev.off()
+  }
+
   list(bar_data = as.data.frame(bardata1), reduced = as.data.frame(reduced_for_plot))
 }
 
@@ -620,10 +671,14 @@ if (!is.null(opt$file2)) {
 # the point of the diverging plot), so when file2 is given their filename
 # includes both dataset names rather than just file1's -- otherwise it
 # looks like file2's half of the comparison never got written, when really
-# it's already in this one plot.
+# it's already in this one plot. "_AND_", not "_vs_": --genes' own name can
+# itself already be a "vs" contrast (e.g. photoreceptor_vs_other), and this
+# combined output isn't a further comparison against it -- it's --genes and
+# --file2's results shown together -- so "_vs_" here would read as a
+# confusing nested three-way comparison.
 combined_output_file_name <- if (!is.null(opt$file2)) {
   paste0(
-    tools::file_path_sans_ext(basename(opt$genes)), "_vs_",
+    tools::file_path_sans_ext(basename(opt$genes)), "_AND_",
     tools::file_path_sans_ext(basename(opt$file2)), opt$output_name
   )
 } else {
