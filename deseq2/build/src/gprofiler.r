@@ -7,8 +7,6 @@ library(devEMF)
 library(ggrepel)
 library(tidyr)
 library(rrvgo)
-library(org.Dr.eg.db)
-library("org.Hs.eg.db")
 library(tibble)
 
 # Define the command-line options
@@ -22,6 +20,13 @@ option_list <- list(
     help = "Organism to use for enrichment analysis, hsapiens,
                 or gmt_ids: GO_BP: gp__httq_So1p_ckU, KEGG legacy: gp__KbhP_AZWh_sxU,
                 KEGG medicus: gp__hHRY_iYNB_uoQ, zebrafish: gp__HunH_2Tcy_ESg, gp__ClfJ_YDuX_eRo, drerio",
+    metavar = "character"
+  ),
+  make_option(c("--orgdb"),
+    type = "character", default = NULL,
+    help = "OrgDb package for rrvgo GO-term reduction. Default is chosen from --organism
+                (hsapiens and the human gmt_ids -> org.Hs.eg.db; drerio and the zebrafish
+                gmt_ids -> org.Dr.eg.db; mmusculus -> org.Mm.eg.db). Required for other organisms.",
     metavar = "character"
   ),
   make_option(c("--genes_only"),
@@ -79,6 +84,31 @@ option_list <- list(
 # Parse the command-line options
 opt_parser <- OptionParser(option_list = option_list)
 opt <- parse_args(opt_parser)
+
+# pick the OrgDb used by rrvgo from --organism (gProfiler organism code or the
+# gmt_id of an uploaded custom GMT), unless --orgdb is given explicitly
+orgdb_by_organism <- c(
+  hsapiens = "org.Hs.eg.db",
+  gp__httq_So1p_ckU = "org.Hs.eg.db", # human GO_BP gmt
+  gp__KbhP_AZWh_sxU = "org.Hs.eg.db", # human KEGG legacy gmt
+  gp__hHRY_iYNB_uoQ = "org.Hs.eg.db", # human KEGG medicus gmt
+  drerio = "org.Dr.eg.db",
+  gp__HunH_2Tcy_ESg = "org.Dr.eg.db", # zebrafish gmt
+  gp__ClfJ_YDuX_eRo = "org.Dr.eg.db", # zebrafish gmt
+  mmusculus = "org.Mm.eg.db"
+)
+orgdb <- if (!is.null(opt$orgdb)) opt$orgdb else unname(orgdb_by_organism[opt$organism])
+if (is.na(orgdb)) {
+  stop(
+    "No OrgDb known for --organism '", opt$organism,
+    "'. Pass one with --orgdb (e.g. --orgdb org.Hs.eg.db)."
+  )
+}
+if (!requireNamespace(orgdb, quietly = TRUE)) {
+  stop("OrgDb package '", orgdb, "' is not installed (needed for rrvgo).")
+}
+suppressPackageStartupMessages(library(orgdb, character.only = TRUE))
+message("Using ", orgdb, " for rrvgo term reduction (--organism ", opt$organism, ")")
 
 # run gProfiler enrichment + rrvgo term reduction for one gene-list file.
 # returns list(bar_data, reduced) with un-signed (positive) scores;
@@ -173,9 +203,9 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
   ############### bar plot data ################
   bar_data <- flattened_results[, c("term_id", "term_name", "p.adj")]
   # add neg.log.adj.p
-  bar_data$neg.log.adj.pvalue <- -log(bar_data$p.adj)
-  # subset significant ones
-  bar_data <- subset(bar_data, neg.log.adj.pvalue >= 1.3)
+  bar_data$neg.log.adj.pvalue <- -log10(bar_data$p.adj)
+  # subset significant ones (-log10(0.05) = 1.3, i.e. p.adj <= 0.05)
+  bar_data <- subset(bar_data, neg.log.adj.pvalue >= -log10(0.05))
 
   # Remove "GOBP" prefix and split term names by "_" and take the last 3 parts
   bardata1 <- bar_data
@@ -195,7 +225,7 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
   go_results <- bar_data
   sim_matrix <- calculateSimMatrix(
     go_results$term_id,
-    orgdb    = "org.Dr.eg.db",
+    orgdb    = orgdb,
     ont      = "BP", # or "MF", "CC"
     method   = "Rel" # Relevance similarity — generally recommended
   )
@@ -232,7 +262,7 @@ run_gprofiler_analysis <- function(gene_file, output_file_name) {
       sim_matrix,
       scores,
       threshold = 0.7, # similarity cutoff; 0.7 = moderately aggressive collapsing
-      orgdb     = "org.Dr.eg.db"
+      orgdb     = orgdb
     )
   }
 
