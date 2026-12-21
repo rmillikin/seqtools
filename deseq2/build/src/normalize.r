@@ -7,11 +7,21 @@ suppressPackageStartupMessages(library("optparse"))
 option_list <- list(
     make_option(c("--counts"),
         type = "character", default = NULL,
-        help = "Path to the counts CSV file", metavar = "character"
+        help = "Name of the counts CSV file inside --data_dir", metavar = "character"
     ),
-    make_option(c("--output_dir"),
+    make_option(c("--data_dir"),
         type = "character", default = NULL,
-        help = "Path to the output directory", metavar = "character"
+        help = "Directory containing the input files; outputs are also written here", metavar = "character"
+    ),
+    make_option(c("--design"),
+        type = "character", default = "~1",
+        help = "DESeq2 design formula, e.g. \"~ format + celltype + format:celltype\" [default %default]",
+        metavar = "character"
+    ),
+    make_option(c("--metadata"),
+        type = "character", default = NULL,
+        help = "Name of a sample metadata CSV inside --data_dir, with a 'sample' column (matching counts column names) plus one column per design variable. Required when --design is not ~1",
+        metavar = "character"
     )
 )
 
@@ -24,9 +34,17 @@ if (is.null(opt$counts)) {
     stop("The counts file must be provided using the --counts flag")
 }
 
-if (is.null(opt$output_dir)) {
-    stop("The output directory must be provided using the --output-dir flag")
+if (is.null(opt$data_dir)) {
+    stop("The data directory must be provided using the --data_dir flag")
 }
+# remove trailing slash from data_dir if it exists
+opt$data_dir <- gsub("/$", "", opt$data_dir)
+if (!dir.exists(opt$data_dir)) {
+    stop("The data directory does not exist: ", opt$data_dir)
+}
+
+# input files are located inside data_dir
+counts_path <- file.path(opt$data_dir, opt$counts)
 
 # Function to check if a file exists and has the .csv extension
 check_csv_file <- function(file_path, file_type) {
@@ -39,15 +57,10 @@ check_csv_file <- function(file_path, file_type) {
 }
 
 # Check that the counts and design files exist and are CSV files
-check_csv_file(opt$counts, "counts")
-# remove trailing slash from output_dir if it exists
-opt$output_dir <- gsub("/$", "", opt$output_dir)
-
-# make the output directory
-dir.create(opt$output_dir, showWarnings = FALSE)
+check_csv_file(counts_path, "counts")
 
 # read the counts data
-df <- read.csv2(opt$counts, header = TRUE, row.names = 1, sep = ",")
+df <- read.csv2(counts_path, header = TRUE, row.names = 1, sep = ",")
 
 # Check and clean rownames (gene names)
 message("Original rownames (first 5): ", paste(head(rownames(df)), collapse = ", "))
@@ -65,8 +78,47 @@ countData <- round(df2)
 # get sample names
 sample_names <- colnames(countData)
 
+# parse the design formula
+design_formula <- tryCatch(
+    as.formula(opt$design),
+    error = function(e) stop("Could not parse --design as a formula: ", opt$design, "\n", conditionMessage(e))
+)
+design_vars <- all.vars(design_formula)
+message("Design: ", paste(deparse(design_formula), collapse = ""))
+
+# build colData
+if (length(design_vars) == 0) {
+    col_data <- data.frame(sample = sample_names, row.names = sample_names)
+} else {
+    if (is.null(opt$metadata)) {
+        stop("--metadata must be provided when --design uses variables: ", paste(design_vars, collapse = ", "))
+    }
+    metadata_path <- file.path(opt$data_dir, opt$metadata)
+    check_csv_file(metadata_path, "metadata")
+    col_data <- read.csv(metadata_path, header = TRUE, stringsAsFactors = FALSE, check.names = FALSE)
+    if (!"sample" %in% colnames(col_data)) {
+        stop("The metadata file must have a 'sample' column")
+    }
+    col_data$sample <- trimws(gsub("['\"]", "", col_data$sample))
+    missing_vars <- setdiff(design_vars, colnames(col_data))
+    if (length(missing_vars) > 0) {
+        stop("Design variables not found in metadata: ", paste(missing_vars, collapse = ", "))
+    }
+    missing_samples <- setdiff(sample_names, col_data$sample)
+    if (length(missing_samples) > 0) {
+        stop("Samples in counts but not in metadata: ", paste(missing_samples, collapse = ", "))
+    }
+    # reorder metadata to match counts columns
+    col_data <- col_data[match(sample_names, col_data$sample), , drop = FALSE]
+    rownames(col_data) <- col_data$sample
+    # treat character design variables as factors
+    for (v in design_vars) {
+        if (is.character(col_data[[v]])) col_data[[v]] <- factor(col_data[[v]])
+    }
+}
+
 # make deseq2 object
-dds <- DESeqDataSetFromMatrix(countData = countData, colData = data.frame(sample = sample_names), design = ~1)
+dds <- DESeqDataSetFromMatrix(countData = countData, colData = col_data, design = design_formula)
 
 # run DESeq2
 dds <- DESeq(dds)
@@ -75,7 +127,12 @@ dds <- DESeq(dds)
 norm_counts <- counts(dds, normalized = TRUE)
 
 # save normalized counts
-write.csv(norm_counts, file.path(opt$output_dir, "normalized_counts.csv"), row.names = TRUE)
+write.csv(norm_counts, file.path(opt$data_dir, "normalized_counts.csv"), row.names = TRUE)
+
+# get vst normalized
+vsd <- vst(dds, blind = FALSE) # use blind = FALSE when you've already specified a design
+mat <- assay(vsd) # genes x samples matrix of transformed values
+write.csv(mat, file.path(opt$data_dir, "vst_normalized_counts.csv"), row.names = TRUE)
 
 # write packages
-writeLines(capture.output(sessionInfo()), file.path(opt$output_dir, "sessionInfo.txt"))
+writeLines(capture.output(sessionInfo()), file.path(opt$data_dir, "sessionInfo.txt"))
