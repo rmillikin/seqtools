@@ -166,3 +166,6 @@ cython_debug/
 *.png
 *.txt
 .DS_Store
+
+# big data files
+deseq2.sif
