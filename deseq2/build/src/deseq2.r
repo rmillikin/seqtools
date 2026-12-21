@@ -2,6 +2,7 @@ suppressPackageStartupMessages(library("DESeq2"))
 suppressPackageStartupMessages(library("AnnotationDbi"))
 suppressPackageStartupMessages(library("org.Hs.eg.db"))
 suppressPackageStartupMessages(library("optparse"))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 # Define the command-line options
 option_list <- list(
@@ -74,6 +75,7 @@ opt$output_dir <- gsub("/$", "", opt$output_dir)
 
 # make the output directory
 dir.create(opt$output_dir, showWarnings = FALSE)
+write_parameters(opt, file.path(opt$output_dir, "parameters.csv"))
 
 
 # The design file is in CSV format and must have the headers "sample" and "condition"
@@ -258,4 +260,4 @@ for (i in 1:nrow(contrasts)) {
 }
 
 # write packages
-writeLines(capture.output(sessionInfo()), file.path(opt$output_dir, "sessionInfo.txt"))
+write_session_info(file.path(opt$output_dir, "sessionInfo.txt"))

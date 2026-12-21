@@ -26,6 +26,7 @@ suppressPackageStartupMessages({
     library(AnnotationDbi)
     library(org.Hs.eg.db)
 })
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 opt <- parse_args(OptionParser(option_list = list(
     make_option("--data",
@@ -78,6 +79,7 @@ for (arg in c("data", "gene_set", "out")) {
 if (!opt$method %in% c("gsva", "ssgsea")) stop("--method must be 'gsva' or 'ssgsea'")
 stem <- paste0(sub("\\.(csv|png)$", "", opt$out), "_", opt$method)
 dir.create(dirname(stem), showWarnings = FALSE, recursive = TRUE)
+write_parameters(opt, paste0(stem, "_parameters.csv"))
 
 # ---- Gene sets ------------------------------------------------------------------
 read_gmt <- function(f) {
@@ -289,3 +291,5 @@ if (length(contrast_res)) {
         title = "limma logFC of GSVA scores (* padj < 0.05, ** padj < 0.01)"
     )
 }
+
+write_session_info(paste0(stem, "_sessionInfo.txt"))

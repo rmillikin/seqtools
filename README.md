@@ -73,6 +73,12 @@ Outputs in `--output_dir`:
 ## Running downstream steps separately
 Every script is in `deseq2/build/src/` and is run with `Rscript <script> [options]`. Run any script with `--help` to see all of its options. The examples below assume DESeq2 output is in `results/01.DEseq2/`.
 
+Each script also records how it was run, using the shared helper `run_info.R`, which must stay in the same folder as the scripts:
+- `parameters.csv`: the script path, run time, working directory and every option used
+- `sessionInfo.txt`: R and package versions
+
+`deseq2.r` and `normalize.r` write these into their output folder. The other scripts prefix them with their output name (e.g. `PCA_vst_parameters.csv`, `treatment_vs_control_GO_sessionInfo.txt`), so several runs can share a folder.
+
 A typical order:
 1. `deseq2.r`: DE results and normalized counts
 2. `normalize.r`: VST values (for PCA / heatmaps), optionally with a design formula
@@ -81,7 +87,7 @@ A typical order:
 5. `gsea.R` (GSEA / ORA), `gprofiler.r` (g:Profiler GO enrichment), `gsva.R` (per-sample pathway scores)
 
 ### Normalized counts and VST (`normalize.r`)
-Writes `normalized_counts.csv`, `vst_normalized_counts.csv` and `sessionInfo.txt` into `--data_dir`, which is also where the input files are read from.
+Writes `normalized_counts.csv`, `vst_normalized_counts.csv`, `parameters.csv` and `sessionInfo.txt` into `--data_dir`, which is also where the input files are read from.
 ```
 Rscript normalize.r --data_dir results/01.DEseq2 --counts counts.csv
 # with a design (used by the VST; normalized counts do not depend on it):

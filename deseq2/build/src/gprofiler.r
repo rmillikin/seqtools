@@ -1,5 +1,6 @@
 suppressPackageStartupMessages(library("gprofiler2"))
 suppressPackageStartupMessages(library("optparse"))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 library(dplyr)
 library("ggplot2")
 library(reshape2)
@@ -315,6 +316,7 @@ order_terms_by_file <- function(df, term_col) {
 
 # run the enrichment + reduction pipeline for file1 (required) and file2 (optional)
 output_file_name <- paste0(tools::file_path_sans_ext(basename(opt$genes)), opt$output_name)
+write_parameters(opt, file.path(opt$output_dir, paste0(output_file_name, "_parameters.csv")))
 results1 <- run_gprofiler_analysis(opt$genes, output_file_name)
 
 results2 <- NULL
@@ -401,4 +403,4 @@ writeLines(
 )
 
 # write packages
-writeLines(capture.output(sessionInfo()), file.path(opt$output_dir, "sessionInfo.txt"))
+write_session_info(file.path(opt$output_dir, paste0(output_file_name, "_sessionInfo.txt")))

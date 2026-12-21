@@ -5,6 +5,7 @@ suppressPackageStartupMessages(library("optparse"))
 suppressPackageStartupMessages(library("ggpubr"))
 suppressPackageStartupMessages(library("ComplexHeatmap"))
 suppressPackageStartupMessages(library("circlize"))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 # Define the command-line options
 option_list <- list(
@@ -54,6 +55,8 @@ opt <- parse_args(opt_parser)
 if (is.null(opt$data)) {
   stop("The data file must be provided using the --data flag")
 }
+run_prefix <- sub("\\.(png|svg)$", "", opt$output)
+write_parameters(opt, paste0(run_prefix, "_parameters.csv"))
 
 # Function to check if a file exists and has the .csv extension
 check_csv_file <- function(file_path, file_type) {
@@ -182,3 +185,5 @@ ggsave(svg_filename, plot = grid.grabExpr(draw(my_heatmap)), width = w, height =
 
 # write output_text to a file
 # write(output_text, file = "/mnt/data/README_Heatmap.txt")
+
+write_session_info(paste0(run_prefix, "_sessionInfo.txt"))

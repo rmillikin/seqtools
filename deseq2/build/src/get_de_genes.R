@@ -15,6 +15,7 @@
 #       --universe MS_1_vs_NIKS_pLXSB_universe.csv --gene_sets gene_sets.csv --out out.csv
 
 suppressPackageStartupMessages(library(optparse))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 opt <- parse_args(OptionParser(option_list = list(
     make_option("--deseq",
@@ -43,6 +44,7 @@ if (is.null(opt$deseq)) stop("--deseq is required")
 if (!file.exists(opt$deseq)) stop("File not found: ", opt$deseq)
 if (opt$lfc < 0) stop("--lfc must be >= 0 (down-regulated genes use -lfc)")
 prefix <- if (is.null(opt$out)) sub("\\.csv$", "", opt$deseq) else sub("\\.csv$", "", opt$out)
+write_parameters(opt, paste0(prefix, "_parameters.csv"))
 
 df <- read.csv(opt$deseq, check.names = FALSE, stringsAsFactors = FALSE)
 for (col in c("log2FoldChange", opt$p_column)) {
@@ -104,3 +106,4 @@ message(sprintf(
     nrow(up), sum(!is.na(up$gene_symbol)), nrow(down), sum(!is.na(down$gene_symbol))
 ))
 for (f in files) message("[de] wrote ", f)
+write_session_info(paste0(prefix, "_sessionInfo.txt"))

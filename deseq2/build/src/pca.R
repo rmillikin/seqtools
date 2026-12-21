@@ -15,6 +15,7 @@ suppressPackageStartupMessages({
     library(optparse)
     library(ggplot2)
 })
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 opt <- parse_args(OptionParser(option_list = list(
     make_option("--data",
@@ -130,6 +131,7 @@ if (grepl("\\.(png|pdf)$", opt$out, ignore.case = TRUE)) {
     stem <- opt$out
 }
 dir.create(dirname(plot_file), showWarnings = FALSE, recursive = TRUE)
+write_parameters(opt, paste0(stem, "_parameters.csv"))
 write.csv(pca_data, paste0(stem, "_coords.csv"), row.names = FALSE)
 writeLines(paste0("PC", 1:n_pc, ": ", pct_var[1:n_pc], "%"), paste0(stem, "_variance.txt"))
 
@@ -166,3 +168,5 @@ if (opt$label != "none") {
 ggsave(plot_file, plot = pca_plot, width = 8, height = 6, dpi = 300)
 cat("PCA plot saved to", plot_file, "\n")
 cat("PC coordinates saved to", paste0(stem, "_coords.csv"), "\n")
+
+write_session_info(paste0(stem, "_sessionInfo.txt"))

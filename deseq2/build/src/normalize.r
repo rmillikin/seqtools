@@ -2,6 +2,7 @@ suppressPackageStartupMessages(library("DESeq2"))
 suppressPackageStartupMessages(library("AnnotationDbi"))
 suppressPackageStartupMessages(library("org.Hs.eg.db"))
 suppressPackageStartupMessages(library("optparse"))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 # Define the command-line options
 option_list <- list(
@@ -42,6 +43,7 @@ opt$data_dir <- gsub("/$", "", opt$data_dir)
 if (!dir.exists(opt$data_dir)) {
     stop("The data directory does not exist: ", opt$data_dir)
 }
+write_parameters(opt, file.path(opt$data_dir, "parameters.csv"))
 
 # input files are located inside data_dir
 counts_path <- file.path(opt$data_dir, opt$counts)
@@ -135,4 +137,4 @@ mat <- assay(vsd) # genes x samples matrix of transformed values
 write.csv(mat, file.path(opt$data_dir, "vst_normalized_counts.csv"), row.names = TRUE)
 
 # write packages
-writeLines(capture.output(sessionInfo()), file.path(opt$data_dir, "sessionInfo.txt"))
+write_session_info(file.path(opt$data_dir, "sessionInfo.txt"))

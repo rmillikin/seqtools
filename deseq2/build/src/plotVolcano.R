@@ -1,6 +1,7 @@
 suppressPackageStartupMessages(library("optparse"))
 suppressPackageStartupMessages(library("ggplot2"))
-library(ggrepel)
+suppressPackageStartupMessages(library(ggrepel))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 # Define command-line options
 option_list <- list(
@@ -50,6 +51,8 @@ opt <- parse_args(opt_parser)
 if (is.null(opt$data)) {
     stop("The data file must be provided using the --data flag")
 }
+run_prefix <- sub("\\.png$", "", opt$output)
+write_parameters(opt, paste0(run_prefix, "_parameters.csv"))
 
 # Load data
 data <- read.csv(opt$data, header = TRUE, check.names = FALSE, stringsAsFactors = FALSE)
@@ -156,3 +159,5 @@ volcano_plot <- ggplot(data, aes(x = log2FoldChange, y = neg_log10_padj)) +
 # save as .png
 png_filename <- ifelse(grepl(".png$", opt$output), opt$output, paste0(opt$output, ".png"))
 ggsave(filename = png_filename, plot = volcano_plot, width = 10, height = 8, dpi = 300)
+
+write_session_info(paste0(run_prefix, "_sessionInfo.txt"))

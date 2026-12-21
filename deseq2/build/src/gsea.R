@@ -21,6 +21,7 @@ suppressPackageStartupMessages({
     library(reactome.db)
     library(ggplot2)
 })
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 opt <- parse_args(OptionParser(option_list = list(
     make_option("--deseq",
@@ -172,6 +173,7 @@ message(sprintf(
     "[gsea] outputs: %s_* (%s), %s_reactome_* (Reactome)",
     basename(gene_set_out), gene_set_name, basename(out_base)
 ))
+write_parameters(opt, paste0(gene_set_out, "_parameters.csv"))
 
 # ---- Build ranked gene lists ---------------------------------------------------
 # Named vector of --rank_by values from a DESeq2-style CSV, keyed by gene symbol
@@ -218,6 +220,7 @@ message(sprintf("[input] %d unique gene symbols in %s", length(input_ranks), opt
 
 if (opt$ora_only && length(input_ranks) == 0) {
     message(sprintf("[ora] no genes in %s; nothing to test", opt$deseq))
+    write_session_info(paste0(gene_set_out, "_sessionInfo.txt"))
     quit(save = "no", status = 0)
 }
 
@@ -554,3 +557,5 @@ if (!is.null(universe)) {
         id2sym = input_entrez$id2sym
     )
 }
+
+write_session_info(paste0(gene_set_out, "_sessionInfo.txt"))
