@@ -10,6 +10,8 @@
 #   --deseq LIST.csv --universe FULL.csv   GSEA on FULL.csv, plus over-representation
 #                                          (fgsea::fora) of the LIST.csv genes (all/up/down)
 #                                          against the genes tested in FULL.csv.
+#   --deseq LIST.csv --universe FULL.csv --ora_only
+#                                          ORA only (gene sets + Reactome), no GSEA.
 
 suppressPackageStartupMessages({
     library(optparse)
@@ -33,8 +35,19 @@ opt <- parse_args(OptionParser(option_list = list(
     make_option("--out",
         type = "character",
         help = paste(
-            "Output prefix (a trailing .csv is ignored). Writes <out>_gsea*.csv/.pdf,",
-            "<out>_ora*.csv/.pdf (with --universe) and the same for <out>_reactome_*"
+            "Output prefix (a trailing .csv is ignored), e.g. the contrast name. Gene set",
+            "results go to <out>_<label>_gsea*/_ora* (label from --gene_set_label) and",
+            "Reactome results to <out>_reactome_gsea*/_ora*"
+        )
+    ),
+    make_option("--gene_set_label",
+        type = "character", default = "auto",
+        help = paste(
+            "Label added to the gene set output names. auto = from the GMT file names",
+            "(c5.go.* -> GO, *kegg* -> KEGG, *reactome* -> Reactome, h.all/hallmark ->",
+            "Hallmark; several -> e.g. GO_KEGG); none = no label; anything else is used",
+            "as is. If --out already ends in _<label> it is not added twice, and it is",
+            "left out of the Reactome names [default %default]"
         )
     ),
     make_option("--n_perm_simple",
@@ -61,6 +74,13 @@ opt <- parse_args(OptionParser(option_list = list(
             "genes with non-NA padj as background, written to <out>_ora.csv [default: none]"
         )
     ),
+    make_option("--ora_only",
+        action = "store_true", default = FALSE,
+        help = paste(
+            "Run only ORA of the --deseq genes against --universe (gene sets and Reactome);",
+            "skip GSEA. Requires --universe. Up/down split by the sign of --rank_by"
+        )
+    ),
     make_option("--seed",
         type = "integer", default = 42L,
         help = "Random seed; fgsea and collapsePathways use permutations [default %default]"
@@ -71,7 +91,7 @@ opt <- parse_args(OptionParser(option_list = list(
     ),
     make_option("--reactome_out",
         type = "character", default = NULL,
-        help = "Output prefix for Reactome results [default: <out>_reactome]"
+        help = "Output prefix for Reactome results [default: <out>_reactome, without the gene set label]"
     ),
     make_option("--rank_by",
         type = "character", default = "stat",
@@ -87,6 +107,7 @@ opt <- parse_args(OptionParser(option_list = list(
     )
 )))
 
+if (opt$ora_only && is.null(opt$universe)) stop("--ora_only needs --universe (the ORA background)")
 dir.create(dirname(opt$out), showWarnings = FALSE, recursive = TRUE)
 
 # ---- Read GMT files and merge into one named list of gene sets ----------------
@@ -114,6 +135,42 @@ for (f in gmt_files) {
 message(sprintf(
     "[gsea] loaded %d gene sets from %d GMT file(s)",
     length(gene_sets), length(gmt_files)
+))
+
+# ---- Output names ---------------------------------------------------------------
+# Gene set results: <base>_<label>_*, Reactome results: <base>_reactome_*
+gmt_label <- function(f) {
+    b <- tolower(basename(f))
+    if (grepl("(^|[._])go([._]|$)|gene_?ontology", b)) return("GO")
+    if (grepl("kegg", b)) return("KEGG")
+    if (grepl("reactome", b)) return("Reactome")
+    if (grepl("hallmark|^h\\.all", b)) return("Hallmark")
+    if (grepl("wikipathways|wp_", b)) return("WikiPathways")
+    NA_character_
+}
+gs_label <- if (tolower(opt$gene_set_label) == "auto") {
+    labs <- vapply(gmt_files, gmt_label, character(1))
+    if (any(is.na(labs))) "genesets" else paste(unique(labs), collapse = "_")
+} else if (tolower(opt$gene_set_label) == "none") {
+    ""
+} else {
+    opt$gene_set_label
+}
+out_base <- sub("(\\.csv)?$", "", opt$out)
+if (nzchar(gs_label)) {
+    # --out may already end in the label (e.g. MS_1_vs_NHDF_pLXSB_GO): don't add it twice
+    suffix <- paste0("_", gs_label)
+    if (tolower(substring(out_base, nchar(out_base) - nchar(suffix) + 1)) == tolower(suffix)) {
+        out_base <- substring(out_base, 1, nchar(out_base) - nchar(suffix))
+    }
+    gene_set_out <- paste0(out_base, suffix)
+} else {
+    gene_set_out <- out_base
+}
+gene_set_name <- if (nzchar(gs_label)) gs_label else "gene sets"
+message(sprintf(
+    "[gsea] outputs: %s_* (%s), %s_reactome_* (Reactome)",
+    basename(gene_set_out), gene_set_name, basename(out_base)
 ))
 
 # ---- Build ranked gene lists ---------------------------------------------------
@@ -159,12 +216,19 @@ to_entrez <- function(r) {
 input_ranks <- read_ranks(opt$deseq)
 message(sprintf("[input] %d unique gene symbols in %s", length(input_ranks), opt$deseq))
 
-gsea_file <- if (!is.null(opt$universe)) opt$universe else opt$deseq
-ranks <- if (!is.null(opt$universe)) read_ranks(opt$universe) else input_ranks
-message(sprintf(
-    "[gsea] ranked %d unique gene symbols by '%s' from %s",
-    length(ranks), opt$rank_by, gsea_file
-))
+if (opt$ora_only && length(input_ranks) == 0) {
+    message(sprintf("[ora] no genes in %s; nothing to test", opt$deseq))
+    quit(save = "no", status = 0)
+}
+
+if (!opt$ora_only) {
+    gsea_file <- if (!is.null(opt$universe)) opt$universe else opt$deseq
+    ranks <- if (!is.null(opt$universe)) read_ranks(opt$universe) else input_ranks
+    message(sprintf(
+        "[gsea] ranked %d unique gene symbols by '%s' from %s",
+        length(ranks), opt$rank_by, gsea_file
+    ))
+}
 
 # Sort by padj and flatten leadingEdge (a list column) to a '/'-joined string so
 # it fits a CSV. id2sym optionally maps leading-edge IDs (e.g. Entrez) to symbols.
@@ -445,31 +509,33 @@ if (!is.null(opt$universe)) {
     # Drop unmapped Ensembl IDs: they can never be in a symbol gene set and
     # would only inflate the background size.
     ugenes <- as.character(u[[ucol]])
-    ugenes <- ugenes[!grepl("^ENSG[0-9]{11}", ugenes)]
+    ugenes <- ugenes[!is.na(ugenes) & ugenes != "" & !grepl("^ENSG[0-9]{11}", ugenes)]
     universe <- unique(c(ugenes, names(input_ranks)))
     message(sprintf("[ora] universe: %d genes from %s", length(universe), opt$universe))
 }
 
 # ---- GMT gene sets ----------------------------------------------------------------
-run_gsea(gene_sets, ranks, opt$out, "gene sets")
-if (!is.null(universe)) run_ora(gene_sets, input_ranks, universe, opt$out, "gene sets")
+if (!opt$ora_only) run_gsea(gene_sets, ranks, gene_set_out, gene_set_name)
+if (!is.null(universe)) run_ora(gene_sets, input_ranks, universe, gene_set_out, gene_set_name)
 
 # ---- Reactome pathways (keyed by Entrez ID) ---------------------------------------
 reactome_out <- if (!is.null(opt$reactome_out)) {
     opt$reactome_out
 } else {
-    sub("(\\.csv)?$", "_reactome.csv", opt$out)
+    paste0(out_base, "_reactome.csv")
 }
 
-gsea_entrez <- to_entrez(ranks)
-message(sprintf(
-    "[gsea] Reactome: %d of %d symbols mapped to Entrez IDs",
-    length(gsea_entrez$ranks), length(ranks)
-))
-run_gsea(reactomePathways(names(gsea_entrez$ranks)), gsea_entrez$ranks,
-    reactome_out, "Reactome pathways",
-    id2sym = gsea_entrez$id2sym
-)
+if (!opt$ora_only) {
+    gsea_entrez <- to_entrez(ranks)
+    message(sprintf(
+        "[gsea] Reactome: %d of %d symbols mapped to Entrez IDs",
+        length(gsea_entrez$ranks), length(ranks)
+    ))
+    run_gsea(reactomePathways(names(gsea_entrez$ranks)), gsea_entrez$ranks,
+        reactome_out, "Reactome pathways",
+        id2sym = gsea_entrez$id2sym
+    )
+}
 
 if (!is.null(universe)) {
     input_entrez <- to_entrez(input_ranks)

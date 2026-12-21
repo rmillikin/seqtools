@@ -107,6 +107,9 @@ design <- NULL
 if (!is.null(opt$design)) {
     design <- read.csv(opt$design, stringsAsFactors = FALSE)
     stopifnot(all(c("sample", "condition") %in% names(design)))
+    # trim stray whitespace (e.g. "NIKS_pLXSB " from Excel) so names match the contrasts
+    design$sample <- trimws(design$sample)
+    design$condition <- trimws(design$condition)
     missing_samples <- setdiff(design$sample, sample_cols)
     if (length(missing_samples)) stop("Design samples not in --data: ", paste(missing_samples, collapse = ", "))
     sample_cols <- design$sample
@@ -174,6 +177,8 @@ if (!is.null(opt$contrasts)) {
     if (is.null(design)) stop("--contrasts needs --design")
     contrasts <- read.csv(opt$contrasts, stringsAsFactors = FALSE)
     stopifnot(all(c("treatment", "control") %in% names(contrasts)))
+    contrasts$treatment <- trimws(contrasts$treatment)
+    contrasts$control <- trimws(contrasts$control)
     for (i in seq_len(nrow(contrasts))) {
         trt <- contrasts$treatment[i]
         ctl <- contrasts$control[i]

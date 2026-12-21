@@ -20,6 +20,15 @@ option_list <- list(
   make_option(c("--output_dir"),
     type = "character", default = NULL,
     help = "Path to the output directory", metavar = "character"
+  ),
+  make_option(c("--shrink"),
+    type = "character", default = "ashr",
+    help = paste(
+      "LFC shrinkage method (lfcShrink) for the extra log2FoldChange_shrunk/lfcSE_shrunk",
+      "columns: ashr, apeglm, normal or none. log2FoldChange, stat and padj are unshrunk",
+      "[default %default]"
+    ),
+    metavar = "character"
   )
 )
 
@@ -73,10 +82,14 @@ dir.create(opt$output_dir, showWarnings = FALSE)
 
 # Read the design file.
 design <- read.csv2(opt$design, header = TRUE, stringsAsFactors = F, sep = ",")
-design$condition <- factor(design$condition)
+# trim stray whitespace (e.g. "NIKS_pLXSB " from Excel) so names match the contrasts
+design$sample <- trimws(design$sample)
+design$condition <- factor(trimws(design$condition))
 
 # Read the contrasts file.
-contrasts <- read.csv2(opt$contrasts, header = TRUE, sep = ",")
+contrasts <- read.csv2(opt$contrasts, header = TRUE, stringsAsFactors = F, sep = ",")
+contrasts$treatment <- trimws(contrasts$treatment)
+contrasts$control <- trimws(contrasts$control)
 
 # Isolate the sample names.
 sample_names <- design$sample
@@ -96,6 +109,18 @@ df2[] <- lapply(df, function(x) as.numeric(as.character(x))) # Using df2[] prese
 
 # round the count data to integers
 countData <- round(df2[, sample_names])
+
+# check the shrinkage method (and that its package is installed) before the long DESeq() run
+opt$shrink <- tolower(opt$shrink)
+if (!opt$shrink %in% c("ashr", "apeglm", "normal", "none")) {
+  stop("--shrink must be one of: ashr, apeglm, normal, none")
+}
+if (opt$shrink %in% c("ashr", "apeglm") && !requireNamespace(opt$shrink, quietly = TRUE)) {
+  stop(
+    "--shrink ", opt$shrink, " needs the '", opt$shrink, "' R package. Install it, ",
+    "or use --shrink normal / --shrink none"
+  )
+}
 
 # create DESEq2 dataset
 dds <- DESeqDataSetFromMatrix(countData = countData, colData = design, design = ~condition)
@@ -163,6 +188,30 @@ for (i in 1:nrow(contrasts)) {
 
   # Extract DESeq2 results for this contrast
   res <- results(dds, contrast = c("condition", contrast$treatment, contrast$control))
+
+  # Shrunken LFCs (lfcShrink) as extra columns; better than raw log2FoldChange for
+  # ranking/plotting because noisy low-count genes are pulled toward 0
+  if (opt$shrink != "none") {
+    if (opt$shrink == "apeglm") {
+      # apeglm shrinks a model coefficient, so refit with the control as reference level
+      dds_c <- dds
+      dds_c$condition <- relevel(dds_c$condition, ref = contrast$control)
+      dds_c <- nbinomWaldTest(dds_c, quiet = TRUE)
+      coef_name <- make.names(paste("condition", contrast$treatment, "vs", contrast$control, sep = "_"))
+      if (!coef_name %in% resultsNames(dds_c)) {
+        stop("Coefficient ", coef_name, " not found; available: ", paste(resultsNames(dds_c), collapse = ", "))
+      }
+      shr <- lfcShrink(dds_c, coef = coef_name, type = "apeglm", quiet = TRUE)
+    } else {
+      shr <- lfcShrink(dds,
+        contrast = c("condition", contrast$treatment, contrast$control),
+        res = res, type = opt$shrink, quiet = TRUE
+      )
+    }
+    res$log2FoldChange_shrunk <- shr[rownames(res), "log2FoldChange"]
+    res$lfcSE_shrunk <- shr[rownames(res), "lfcSE"]
+    message("# Added ", opt$shrink, "-shrunken LFCs for ", result_name)
+  }
   result_df <- as.data.frame(res)
   print(paste0("contrast result dim: ", dim(result_df)))
   # Add gene symbols to the contrast results
