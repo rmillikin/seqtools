@@ -166,3 +166,8 @@ cython_debug/
 *.png
 *.txt
 .DS_Store
+
+# Exceptions to *.txt above: these are intentionally-tracked source/test
+# data, not generated log/output files.
+!deseq2/build/src/organism_orgdb_map.txt
+!deseq2/example_data/gprofiler/*.txt
