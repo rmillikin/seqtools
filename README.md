@@ -56,7 +56,19 @@ Example files are in `deseq2/example_data/`.
 ```
 source run_deseq.sh
 ```
-The Docker image only runs `deseq2.r`. For the downstream steps below, see [Requirements](#requirements-without-docker).
+
+#### Downstream scripts in Docker (`stewartlab/deseq2:v3`)
+The `stewartlab/deseq2:latest` image above only has the packages for `deseq2.r`. `Dockerfile.v3` builds on that image (pinned by digest, so nothing is reinstalled from scratch) and adds everything the downstream scripts need, including decoupleR for `decoupler.R`, plus the current scripts. The original `Dockerfile` is unchanged. Build from `deseq2/build/`:
+```
+docker build -f Dockerfile.v3 -t stewartlab/deseq2:v3 .
+```
+The entrypoint is still `deseq2.r`, so `stewartlab/deseq2:v3` works as a drop-in for `run_deseq.sh`. Run any other script by overriding the entrypoint, e.g.:
+```
+docker run --rm -v /path/to/project:/mnt/data --entrypoint Rscript stewartlab/deseq2:v3 \
+    /src/decoupler.R --deseq /mnt/data/01.DEseq2 --networks collectri \
+    --out /mnt/data/04.tf_activity/decoupler
+```
+Scripts that query web services (`gprofiler.r`, `decoupler.R` with `collectri`) need internet access from the container.
 
 ### Without Docker
 ```
@@ -85,6 +97,7 @@ A typical order:
 3. `pca.R`, `plotVolcano.R`, `plotHeatmap.R`, `plotScatter.R`: QC and result plots
 4. `get_de_genes.R`: up/down gene lists
 5. `gsea.R` (GSEA / ORA), `gprofiler.r` (g:Profiler GO enrichment), `gsva.R` (per-sample pathway scores)
+6. `decoupler.R`: transcription factor / regulon activity per contrast (in the `stewartlab/deseq2:v3` image, or its own conda environment, see below)
 
 ### Normalized counts and VST (`normalize.r`)
 Writes `normalized_counts.csv`, `vst_normalized_counts.csv`, `parameters.csv` and `sessionInfo.txt` into `--data_dir`, which is also where the input files are read from.
@@ -193,6 +206,36 @@ Rscript gsva.R --data results/01.DEseq2/normalized_counts.csv --gene_set gene_se
 - `--method gsva` (default) or `ssgsea`. `--gene_set` takes one GMT or a CSV of GMTs
 - Outputs: `<out>_gsva_scores.csv`, one limma table per contrast, and sample / condition / contrast heatmaps (`--top` or `--filter` picks the gene sets shown)
 
+### TF and regulon activity (`decoupler.R`)
+Infers transcription factor (or any gene-set) activity for each DESeq2 contrast with [decoupleR](https://saezlab.github.io/decoupleR/). It does not build a network from the bulk data: it scores a known network (a prior) against each contrast, so it works with few replicates and with public DE results.
+
+How it scores: for each contrast and each source (a TF or regulon), a univariate linear model (ULM) is fit across all genes, `gene statistic ~ weight of the gene in the source's targets`. Weights are +1 (activated target), -1 (repressed target) or 0 (not a target). The activity score is the t-value of the slope. Positive means the targets move the way the network predicts (activated targets up, repressed targets down) in the first group of the contrast vs the second. P-values are BH-adjusted within each network and contrast.
+
+Run it in the `stewartlab/deseq2:v3` Docker image (see [above](#downstream-scripts-in-docker-stewartlabdeseq2v3)) or in the `decoupler` conda environment (see [Requirements](#requirements-without-docker)):
+```
+conda activate decoupler
+Rscript decoupler.R --deseq results/01.DEseq2 --pattern "_vs_.*\.csv$" \
+    --networks collectri --out results/04.tf_activity/decoupler
+```
+With a custom network as well (e.g. SCENIC regulons), and listing contrast files directly:
+```
+Rscript decoupler.R \
+    --deseq results/01.DEseq2/treatmentA_vs_control.csv,results/01.DEseq2/treatmentB_vs_control.csv \
+    --networks collectri,my_regulons.tsv --out results/04.tf_activity/decoupler
+```
+- `--deseq`: contrast CSVs (comma-separated) or a folder; with a folder, `--pattern` (regex, default `_vs_.*\.csv$`) picks the files. Each file needs a gene symbol column (`gene`, `gene.x` or `gene_symbol`) and the `--stat` column. The contrast name is the file name without `.csv`
+- `--stat`: gene-level statistic, default `stat` (the DESeq2 Wald statistic: fold change weighted by its uncertainty). Rows with no statistic are dropped; duplicated symbols keep the row with the largest |statistic|
+- `--networks`: comma-separated list of
+  - `collectri`: the CollecTRI signed human TF-target network (Müller-Dott et al. 2023), downloaded with OmnipathR (needs internet)
+  - a `.tsv` / `.txt` (tab) or `.csv` file with columns `source`, `target` and optionally `weight` (default 1). Use weight 1 for gene sets with no sign, such as SCENIC regulons, which are activating by construction. The network's label in output names is the file name
+- `--minsize` (default 5): sources with fewer targets in the data are skipped. `--top` (default 25; 0 = all): sources shown in the heatmap and per side in the bar plots. `--padj` (default 0.05): significance threshold in the plots
+- Outputs, per network `<net>`:
+  - `<out>_<net>_activities.csv`: source, contrast, score, p_value, padj, n_targets
+  - `<out>_<net>_heatmap.pdf`: scores, sources x contrasts (`*` padj < 0.05, `**` < 0.01, `***` < 0.001)
+  - `<out>_<net>_barplots.pdf`: top sources per contrast
+  - `<out>_parameters.csv`, `<out>_sessionInfo.txt`
+- Read scores as evidence that a TF's known targets shifted, not as a measure of the TF's own expression or binding. A TF can score high with unchanged mRNA (e.g. activated by phosphorylation)
+
 ### Running the whole pipeline (`main.py`)
 `main.py` runs DESeq2, filtering, g:Profiler and the plots in one go:
 ```
@@ -222,6 +265,12 @@ The downstream scripts need R 4.4 with Bioconductor 3.20. They were tested with 
    Activate the environment before installing. Running `Rscript` from the environment without activating it leaves `make` off the `PATH`, and packages that compile code fail with `make: command not found`.
 3. Optional: `org.Dr.eg.db` / `org.Mm.eg.db` for zebrafish / mouse in `gprofiler.r`.
 4. `main.py` needs Python 3 (standard library only).
+5. Outside Docker, `decoupler.R` runs in its own conda environment. Bioconda has no OmnipathR build for R 4.4, and installing it into the R 4.4 environment through conda would upgrade most of its packages, so this environment uses R 4.5. (Inside an R 4.4 / Bioconductor 3.20 install, `BiocManager::install(c("decoupleR", "OmnipathR"))` also works; that is what the v3 Docker image does.)
+   ```
+   conda create -n decoupler -c conda-forge -c bioconda r-base=4.5 \
+       bioconductor-decoupler bioconductor-omnipathr bioconductor-complexheatmap \
+       r-optparse r-dplyr r-tidyr r-readr r-ggplot2 r-circlize
+   ```
 
 | Package | Tested version | Used by |
 |---|---|---|
@@ -236,3 +285,6 @@ The downstream scripts need R 4.4 with Bioconductor 3.20. They were tested with 
 | gprofiler2 / rrvgo / devEMF | 0.2.3 / 1.18.0 / 4.5.1 | gprofiler.r |
 | dplyr / tidyr / tibble / reshape2 | 1.1.4 / 1.3.1 / 3.2.1 / 1.4.4 | gprofiler.r |
 | optparse | 1.9.1 | all |
+| decoupleR / OmnipathR | 2.12.0 / 3.14.0 (Docker), 2.16.0 / 4.0.4 (conda) | decoupler.R |
+
+`decoupler.R` was tested in both the `stewartlab/deseq2:v3` image (R 4.4.1 / Bioconductor 3.20) and the `decoupler` conda environment (R 4.5), and gives the same scores in each. In OmnipathR 3.14 `decoupleR::get_collectri()` fails before it downloads anything; the script falls back to the OmniPath web API, which returns the same network, and saves it as `<out>_collectri_network.tsv`.

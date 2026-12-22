@@ -1,0 +1,51 @@
+# stewartlab/deseq2:v3 -- DESeq2 plus every downstream script (normalize, PCA, plots, gsea.R,
+# gprofiler.r, gsva.R, decoupler.R) in one image.
+#
+# Built on top of the existing DESeq2 image instead of from scratch. The base image is R 4.4.1 /
+# Bioconductor 3.20; update = FALSE keeps every package already in it as it is.
+#
+# Build (from deseq2/build/):
+#     docker build -f Dockerfile.v3 -t stewartlab/deseq2:v3 .
+# Override the base, e.g. a freshly built local image from ./Dockerfile:
+#     docker build -f Dockerfile.v3 --build-arg BASE=stewartlab/deseq2:latest -t stewartlab/deseq2:v3 .
+#
+# The entrypoint is still deseq2.r. Run the other scripts with --entrypoint Rscript (see README).
+
+# Pinned to the stewartlab/deseq2:latest digest of 2026-12-22, so a later push of :latest
+# does not change this build.
+ARG BASE=stewartlab/deseq2@sha256:7c7cd3bbcd1ad4882604938d37e1421102f71e8c5eae1690bdd7c09f5531a3e0
+FROM ${BASE}
+
+# System libraries:
+#   libglpk / libgmp        igraph, needed by OmnipathR and rrvgo
+#   libmagick++             magick, needed by SpatialExperiment -> GSVA
+#   libfontconfig/freetype  devEMF
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libglpk-dev libgmp-dev libxml2-dev libcurl4-openssl-dev libssl-dev \
+        libmagick++-dev libfontconfig1-dev libfreetype6-dev libpng-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Bioconductor packages
+#   gsea.R:              fgsea, reactome.db
+#   gsva.R:              GSVA, GSEABase, limma, ComplexHeatmap
+#   gprofiler.r:         rrvgo, org.Mm.eg.db / org.Dr.eg.db (mouse / zebrafish)
+#   decoupler.R:         decoupleR, OmnipathR, ComplexHeatmap
+RUN R -e "BiocManager::install(c('fgsea', 'reactome.db', 'GSVA', 'GSEABase', 'limma', 'ComplexHeatmap', \
+        'rrvgo', 'org.Mm.eg.db', 'org.Dr.eg.db', 'decoupleR', 'OmnipathR'), update = FALSE, ask = FALSE)"
+
+# CRAN packages (plots, gprofiler.r, decoupler.R)
+RUN R -e "install.packages(c('circlize', 'ggrepel', 'ggpubr', 'devEMF', 'reshape2', 'tibble', 'readr', \
+        'gprofiler2', 'data.table'), repos = getOption('repos'))"
+
+# Fail the build if anything the scripts load is missing
+RUN Rscript -e "p <- c('DESeq2', 'apeglm', 'ashr', 'AnnotationDbi', 'org.Hs.eg.db', 'org.Mm.eg.db', 'org.Dr.eg.db', \
+        'fgsea', 'reactome.db', 'GSVA', 'GSEABase', 'limma', 'ComplexHeatmap', 'circlize', 'rrvgo', \
+        'gprofiler2', 'devEMF', 'decoupleR', 'OmnipathR', 'ggplot2', 'ggrepel', 'ggpubr', 'dplyr', \
+        'tidyr', 'tibble', 'readr', 'reshape2', 'data.table', 'optparse'); \
+        for (x in p) suppressPackageStartupMessages(library(x, character.only = TRUE)); cat('all', length(p), 'packages load\n')"
+
+# Current scripts (adds decoupler.R and run_info.R)
+COPY ./src /src
+RUN chmod +x /src/*
+
+ENTRYPOINT ["Rscript", "/src/deseq2.r"]
