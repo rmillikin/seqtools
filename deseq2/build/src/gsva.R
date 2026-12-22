@@ -1,377 +1,291 @@
-# Load necessary libraries
-suppressPackageStartupMessages(library("GSVA"))
-suppressPackageStartupMessages(library("GSEABase"))
-suppressPackageStartupMessages(library("ComplexHeatmap"))
-suppressPackageStartupMessages(library("circlize"))
-suppressPackageStartupMessages(library("ggplot2"))
-suppressPackageStartupMessages(library("optparse"))
-suppressPackageStartupMessages(library("limma"))
-
-# Define the command-line options
-option_list <- list(
-    make_option(c("--data"), type = "character", default = NULL,
-                help = "Path to the normalized count matrix .csv file", metavar = "character"),
-    make_option(c("--gene_set"), type = "character", default = NULL,
-                help = "Path to a .gmt file with a list of gene sets to perform GSVA with", metavar = "character"),
-    make_option(c("--filter"), type = "character", default = NULL,
-                help = "comma-separated list of gene set names to filter the final result by", metavar = "character"),
-    make_option(c("--min"), type = "numeric", default = -1.0,
-                help = "Minimum value for the heatmap color scale", metavar = "numeric"),
-    make_option(c("--mid"), type = "numeric", default = 0.0,
-                help = "Middle value for the heatmap color scale", metavar = "numeric"),
-    make_option(c("--max"), type = "numeric", default = 1.0,
-                help = "Maximum value for the heatmap color scale", metavar = "numeric"),
-    make_option(c("--output"), type = "character", default = NULL,
-                help = "Output file path for the heatmap plot. Should end in .png", metavar = "character"),
-    make_option(c("--method"), type = "character", default = "gsva",
-                help = "Algorithm to use to calculate pathway activity scores. Options: gsva, ssgsea", metavar = "character")
-    
-)
-
-# Parse the command-line options
-opt_parser <- OptionParser(option_list = option_list)
-opt <- parse_args(opt_parser)
-
-# Input files
-gmt_file <- opt$gene_set
-deseq2_results_file <- opt$data
-output_png <- opt$output
-gsva_activity_min <- opt$min
-gsva_activity_mid <- opt$mid
-gsva_activity_max <- opt$max
-method <- opt$method
-
-# check that the input files are provided and have the correct extensions
-if (is.null(deseq2_results_file) || !grepl(".csv$", deseq2_results_file)) {
-  stop("The DESeq2 result file must be provided using the --data flag and must end with .csv")
-}
-
-if (is.null(output_png) || !grepl(".png$", output_png)) {
-  stop("The output file path must be provided using the --output flag and must end with .png")
-}
-
-# Load .gmt file if it's provided
-gene_sets <- NULL
-if (!is.null(gmt_file) && grepl(".gmt$", gmt_file)) {
-    gene_sets <- getGmt(gmt_file)
-} else {
-    # If no gene set file is provided, stop
-    stop("The gene set file must be provided using the --gene_set flag and must end with .gmt")
-}
-
-# Load DESeq2 results (genes as row names, normalized expression values)
-deseq2_results <- read.csv(deseq2_results_file, header = TRUE)
-
-# Set row names to the "gene" column and remove it from data frame
-if ("gene" %in% colnames(deseq2_results)) {
-  rownames(deseq2_results) <- deseq2_results$gene
-  deseq2_results <- deseq2_results[, !colnames(deseq2_results) %in% "gene"]
-} else {
-  stop("ERROR: The 'gene' column was not found in the header.")
-}
-
-# Remove non-expression columns
-columns_to_remove <- c("baseMean", "lfcSE", "log2FoldChange", "stat", "pvalue", "padj")
-deseq2_results <- deseq2_results[, !colnames(deseq2_results) %in% columns_to_remove]
-
-# Convert to matrix
-expression_matrix <- as.matrix(deseq2_results)
-
-# remove all columns that don't contain 'Pan24'
-expression_matrix <- expression_matrix[, grepl("Pan24", colnames(expression_matrix))]
-
-# remove rows that have fewer than 3 samples with expression > 10
-expression_matrix <- expression_matrix[rowSums(expression_matrix > 10) >= 3, ]
-
-gsvaPar <- NULL
-if (method == "gsva") {
-    # round expression matrix to integers
-    expression_matrix <- round(expression_matrix)
-
-    # Create a GSVA parameter object
-    gsvaPar <- gsvaParam(expression_matrix, gene_sets, minSize=10, maxSize=500, tau=1.0, kcdf="Poisson")
-} else if (method == "ssgsea") {
-    # log transform
-    expression_matrix <- log(expression_matrix + 1, base = 2)
-
-    # subtract row means
-    expression_matrix <- expression_matrix - rowMeans(expression_matrix)
-
-    # Create a ssGSEA parameter object
-    gsvaPar <- ssgseaParam(expression_matrix, gene_sets, minSize=10, maxSize=500, alpha=0.25)
-} else {
-    stop("ERROR: The method must be either 'gsva' or 'ssgsea'")
-}
-
-# write to .csv
-# file_name <- gsub(".png", "_expression_matrix.csv", output_png)
-# write.csv(expression_matrix, file_name, row.names = TRUE)
-
-# Calculate pathway activity scores
-gsva_results <- gsva(gsvaPar)
-
-# Filter the results geneset name if specified
-filtered_gsva_results <- NULL
-if (!is.null(opt$filter)) {
-    filter_genesets <- unlist(strsplit(opt$filter, ","))
-    filtered_gsva_results <- gsva_results[rownames(gsva_results) %in% filter_genesets, , drop = FALSE]
-} else {
-    filtered_gsva_results <- gsva_results
-}
-
-# create .csv file with GSVA results
-csv_name <- gsub(".png", ".csv", output_png)
-write.csv(gsva_results, file = csv_name, row.names = TRUE)
-
-# print(method, 'done. generating heatmap...')
-
-# Create a color function for the heatmap
-col_fun <- colorRamp2(c(gsva_activity_min, gsva_activity_mid, gsva_activity_max), c("blue", "white", "red"), space = "LUV")
-
-# if not filtering, cluster by rows
-cluster_rows <- is.null(opt$filter)
-
-# Generate a heatmap
-heatmap <- Heatmap(
-    filtered_gsva_results,
-    name = "Pathway Activity",
-    col = col_fun,
-    cluster_rows = cluster_rows,
-    cluster_columns = FALSE,
-    show_row_names = TRUE,
-    show_column_names = TRUE,
-    row_names_gp = gpar(fontsize = 6),
-    column_names_gp = gpar(fontsize = 8),
-    heatmap_legend_param = list(
-        title = "Activity",
-        at = c(gsva_activity_min, gsva_activity_mid, gsva_activity_max),    # Set the legend ticks
-        labels = c(as.character(gsva_activity_min), as.character(gsva_activity_mid), as.character(gsva_activity_max))  # Define custom labels
-    )
-)
-
-# save as .png
-png(output_png, width = 2400, height = 1600, res = 300)
-draw(heatmap, heatmap_legend_side = "right")
-dev.off()
-
-# cat("Pathway activity heatmap saved to", output_png, "\n")
-
-# save as .svg
-svg_filename <- gsub(".png", ".svg", output_png)
-ggsave(svg_filename, plot = grid.grabExpr(draw(heatmap)), width = 8, height = 5.33)
-
-
-
-
-
-
-
-
-# make a heatmap with the significant pathways annotated
-
-
-# define contrasts for limma analysis
-contrasts <- list(
-  c("Pan24Control", "Pan24VIP"),
-  c("Pan24Control", "Pan24Zen"),
-  c("Pan24Control", "Pan24Combo")
-#   c("Pan38Control", "Pan38VIP"),
-#   c("Pan38Control", "Pan38Zen"),
-#   c("Pan38Control", "Pan38Combo")
-)
-
-# Get sample names from GSVA results
-sample_names <- colnames(gsva_results)
-
-# Store extracted GSVA data for each contrast
-contrast_results <- list()
-
-for (contrast in contrasts) {
-    # get control and treatment sample names
-    control_samples <- grep(contrast[1], sample_names, value = TRUE)
-    treatment_samples <- grep(contrast[2], sample_names, value = TRUE)
-
-    if (length(control_samples) == 0 || length(treatment_samples) == 0) {
-        cat("No samples found for contrast", contrast[1], "vs", contrast[2], "\n")
-        next
-    }
-
-    # get GSVA results for control and treatment samples
-    gsva_subset <- gsva_results[, c(control_samples, treatment_samples), drop = FALSE]
-
-    # make design matrix for limma
-    condition_factor <- factor(c(
-        rep("control", length(control_samples)),
-        rep("treatment", length(treatment_samples))
-    ))
-    design <- model.matrix(~condition_factor)
-
-    # perform statistical testing on the GSVA activity scores for this contrast using limma
-    fit <- lmFit(gsva_subset, design)
-    fit <- eBayes(fit)
-    contrast_table <- topTable(fit, coef = 2, adjust.method = "fdr", number = Inf)  # coef = 2 corresponds to "treatment" vs "control"
-
-    # Store results
-    contrast_results[[paste(contrast[1], "vs", contrast[2], sep = "_")]] <- contrast_table
-
-    # Write results to a CSV
-    contrast_table <- data.frame(GeneSet = rownames(contrast_table), contrast_table, row.names = NULL)
-    file_name <- gsub(".png", paste(contrast[1], "vs", contrast[2], ".csv", sep = "_"), output_png)
-    write.csv(contrast_table, file_name, row.names = FALSE)
-}
-
-
-# Extract all unique conditions from the contrasts file
-# condition_names <- unique(unlist(contrasts))
-
-# reorder as Pan24Control, Pan38Control, Pan24VIP, Pan38VIP, Pan24Zen, Pan38Zen, Pan24Combo, Pan38Combo
-# condition_names <- c("Pan24Control", "Pan38Control", "Pan24VIP", "Pan38VIP", "Pan24Zen", "Pan38Zen", "Pan24Combo", "Pan38Combo")
-condition_names <- c("Pan24Control", "Pan24VIP", "Pan24Zen", "Pan24Combo")
-# condition_names <- c("Pan38Control", "Pan38VIP", "Pan38Zen", "Pan38Combo")
-
-# Initialize a matrix to store averaged GSVA scores
-avg_gsva_matrix <- matrix(NA, nrow = nrow(gsva_results), ncol = length(condition_names))
-rownames(avg_gsva_matrix) <- rownames(gsva_results)
-colnames(avg_gsva_matrix) <- condition_names
-
-# Compute the mean GSVA score for each condition
-for (condition in condition_names) {
-  matching_samples <- grep(condition, sample_names, value = TRUE)  # Find sample names containing condition substring
-  avg_gsva_matrix[, condition] <- rowMeans(gsva_results[, matching_samples, drop = FALSE], na.rm = TRUE)
-}
-
-# subtract the mean of each row
-# avg_gsva_matrix <- avg_gsva_matrix - rowMeans(avg_gsva_matrix)
-
-# write avg_gsva_matrix to csv
-# file_name <- gsub(".png", "_avg_gsva_matrix.csv", output_png)
-# write.csv(avg_gsva_matrix, file_name, row.names = TRUE)
-
-
-# Identify significant gene sets from all contrasts
-# significant_gene_sets <- unique(unlist(lapply(contrast_results, function(contrast_table) {
-#     rownames(contrast_table[contrast_table$adj.P.Val <= 0.05, ])
-# })))
-
-# top_n <- 30
-
-# take top 30 downregulated gene sets for Pan24Combo vs Pan24Control
-# top30_pan24_combo <- contrast_results[["Pan24Control_vs_Pan24Combo"]]
-# top30_pan24_combo <- top30_pan24_combo[top30_pan24_combo$logFC < 0, ]
-# top30_pan24_combo <- top30_pan24_combo[order(top30_pan24_combo$adj.P.Val), ]
-# top30_pan24_combo <- rownames(top30_pan24_combo[1:top_n, ])
-
-# print('top 30 gene sets for Pan24Combo vs Pan24Control:')
-# print(top30_pan24_combo)
-
-# take top 30 downregulated gene sets for Pan38Combo vs Pan38Control
-# top30_pan38_combo <- contrast_results[["Pan38Control_vs_Pan38Combo"]]
-# top30_pan38_combo <- top30_pan38_combo[top30_pan38_combo$logFC < 0, ]
-# top30_pan38_combo <- top30_pan38_combo[order(top30_pan38_combo$adj.P.Val), ]
-# top30_pan38_combo <- rownames(top30_pan38_combo[1:top_n, ])
-
-# print('top 30 gene sets for Pan38Combo vs Pan38Control:')
-# print(top30_pan38_combo)
-
-
-# get intersection
-# significant_gene_sets <- intersect(top30_pan24_combo, top30_pan38_combo)
-
-
-# Filter the results geneset name if specified
-filtered_gsva_matrix <- NULL
-if (!is.null(opt$filter)) {
-    significant_gene_sets <- unlist(strsplit(opt$filter, ","))
-    filtered_gsva_matrix <- avg_gsva_matrix[significant_gene_sets, , drop = FALSE]
-} else {
-    filtered_gsva_matrix <- avg_gsva_matrix
-}
-
-
-
-# print('significant gene sets:')
-# print(significant_gene_sets)
-
-# Subset the averaged GSVA matrix to only include significant pathways
-# filtered_gsva_matrix <- avg_gsva_matrix[significant_gene_sets, , drop = FALSE]
-
-# write to csv
-# file_name <- gsub(".png", "avg_gsva_matrix_filtered.csv", output_png)
-# write.csv(filtered_gsva_matrix, file_name, row.names = TRUE)
-
-# Check the dimensions after filtering
-cat("Number of significant gene sets:", nrow(filtered_gsva_matrix), "\n")
-
-
-
-
-# heatmap
-# Create an annotation matrix for significance
-default_pvalue <- 1.0
-significance_matrix <- matrix(default_pvalue, nrow = nrow(filtered_gsva_matrix), ncol = ncol(filtered_gsva_matrix))
-rownames(significance_matrix) <- rownames(filtered_gsva_matrix)
-colnames(significance_matrix) <- colnames(filtered_gsva_matrix)
-
-# Loop through contrasts and mark significant conditions with an asterisk
-for (contrast in contrasts) {
-    # get the gsva result from contrast_results
-    contrast_name <- paste(contrast[1], "vs", contrast[2], sep = "_")
-    contrast_table <- contrast_results[[contrast_name]]
-    control <- contrast[1]
-    treatment <- contrast[2]
-    
-    # extract adjusted p-values for this contrast
-    gene_sets <- rownames(contrast_table)
-    df <- data.frame(GeneSet = rownames(contrast_table), contrast_table, row.names = NULL)
-
-    # save padj in the significance matrix
-    for (gene_set in gene_sets) {
-        if (gene_set %in% rownames(significance_matrix)) {
-            padj <- df[df$GeneSet == gene_set, "adj.P.Val"]
-            significance_matrix[gene_set, treatment] <- padj
-        }
-    }
-}
-
-# Define function to add asterisks for significant values
-asterisk_fun <- function(j, i, x, y, width, height, fill) {
-    # padj <- significance_matrix[i, j]
-    # annot <- ""
-    # if (padj < 0.01) {
-    #     annot <- "**"
-    # } else if (padj < 0.05) {
-    #     annot <- "*"
-    # }
-
-    # if (annot != "") {   
-    #     # y-center the asterisk
-    #     # y <- y - height / 3
-
-    #     grid.text(annot, x, y, gp = gpar(fontsize = 10))
-    # }
-}
-
-# Generate the clustered heatmap with significance annotations
-heatmap <- Heatmap(
-    filtered_gsva_matrix,
-    name = "Pathway Activity",
-    col = col_fun,
-    cluster_rows = cluster_rows,  # Cluster pathways
-    cluster_columns = FALSE,  # Keep conditions in the provided order
-    show_row_names = TRUE,
-    show_column_names = TRUE,
-    row_names_gp = gpar(fontsize = 6),
-    column_names_gp = gpar(fontsize = 8),
-    heatmap_legend_param = list(
-        title = "Activity",
-        at = c(gsva_activity_min, gsva_activity_mid, gsva_activity_max),  # Set legend ticks
-        labels = c(as.character(gsva_activity_min), as.character(gsva_activity_mid), as.character(gsva_activity_max))
+#!/usr/bin/env Rscript
+
+# Gene Set Variation Analysis (GSVA / ssGSEA) on a normalized count matrix.
+#
+# Scores every gene set in every sample, then (with --design and --contrasts)
+# tests each contrast's scores with limma and draws heatmaps.
+#
+# Input matrix: a CSV with a 'gene' column plus one column per sample (e.g.
+# DESeq2 normalized_counts.csv). DESeq2 statistic columns (baseMean,
+# log2FoldChange, ...) are ignored. Ensembl IDs are converted to gene symbols
+# with org.Hs.eg.db so they match symbol GMTs.
+#
+# Outputs (prefix --out):
+#   <out>_gsva_scores.csv                     gene set x sample scores
+#   <out>_gsva_<treatment>_vs_<control>.csv   limma results per contrast
+#   <out>_gsva_sample_heatmap.pdf             per-sample scores
+#   <out>_gsva_condition_heatmap.pdf          mean score per condition
+#   <out>_gsva_contrast_heatmap.pdf           limma logFC per contrast (* padj < 0.05, ** < 0.01)
+
+suppressPackageStartupMessages({
+    library(optparse)
+    library(GSVA)
+    library(limma)
+    library(ComplexHeatmap)
+    library(circlize)
+    library(AnnotationDbi)
+    library(org.Hs.eg.db)
+})
+
+opt <- parse_args(OptionParser(option_list = list(
+    make_option("--data",
+        type = "character",
+        help = "Normalized count matrix CSV with a 'gene' column and one column per sample"
     ),
-    cell_fun = asterisk_fun  # Add asterisks for significance
+    make_option("--gene_set",
+        type = "character",
+        help = "A .gmt file, or a CSV listing GMT files (one per row, header 'gmt')"
+    ),
+    make_option("--out", type = "character", help = "Output prefix (a trailing .csv/.png is ignored)"),
+    make_option("--design",
+        type = "character", default = NULL,
+        help = "CSV with columns 'sample,condition'. Only these samples are used, in this order [default: all samples]"
+    ),
+    make_option("--contrasts",
+        type = "character", default = NULL,
+        help = "CSV with columns 'treatment,control' (conditions from --design) tested with limma [default: none]"
+    ),
+    make_option("--method",
+        type = "character", default = "gsva",
+        help = "gsva or ssgsea [default %default]"
+    ),
+    make_option("--min_size", type = "integer", default = 10L, help = "Minimum gene set size [default %default]"),
+    make_option("--max_size",
+        type = "integer", default = 500L,
+        help = "Maximum gene set size; raise for large custom signatures [default %default]"
+    ),
+    make_option("--min_count",
+        type = "double", default = 10,
+        help = "Keep genes with count > min_count in at least --min_samples samples [default %default]"
+    ),
+    make_option("--min_samples", type = "integer", default = 3L, help = "See --min_count [default %default]"),
+    make_option("--filter",
+        type = "character", default = NULL,
+        help = "Comma-separated gene set names to show in the heatmaps [default: top --top gene sets]"
+    ),
+    make_option("--top",
+        type = "integer", default = 50L,
+        help = "Without --filter, heatmaps show this many gene sets: lowest limma padj across contrasts, or most variable without contrasts [default %default]"
+    ),
+    make_option("--min", type = "double", default = -1, help = "Heatmap color scale minimum [default %default]"),
+    make_option("--mid", type = "double", default = 0, help = "Heatmap color scale middle [default %default]"),
+    make_option("--max", type = "double", default = 1, help = "Heatmap color scale maximum [default %default]")
+)))
+
+for (arg in c("data", "gene_set", "out")) {
+    if (is.null(opt[[arg]])) stop(sprintf("--%s is required", arg))
+}
+if (!opt$method %in% c("gsva", "ssgsea")) stop("--method must be 'gsva' or 'ssgsea'")
+stem <- paste0(sub("\\.(csv|png)$", "", opt$out), "_", opt$method)
+dir.create(dirname(stem), showWarnings = FALSE, recursive = TRUE)
+
+# ---- Gene sets ------------------------------------------------------------------
+read_gmt <- function(f) {
+    lines <- strsplit(readLines(f), "\t")
+    setNames(lapply(lines, function(x) unique(x[-(1:2)])), vapply(lines, `[`, "", 1))
+}
+gmt_files <- if (grepl("\\.gmt$", opt$gene_set)) {
+    opt$gene_set
+} else {
+    tab <- read.csv(opt$gene_set, stringsAsFactors = FALSE)
+    if ("gmt" %in% names(tab)) tab$gmt else tab[[1]]
+}
+missing_gmt <- gmt_files[!file.exists(gmt_files)]
+if (length(missing_gmt)) stop("GMT file(s) not found: ", paste(missing_gmt, collapse = ", "))
+gene_sets <- do.call(c, lapply(gmt_files, read_gmt))
+gene_sets <- gene_sets[!duplicated(names(gene_sets))]
+message(sprintf("[gsva] loaded %d gene sets from %d GMT file(s)", length(gene_sets), length(gmt_files)))
+
+# ---- Expression matrix ------------------------------------------------------------
+df <- read.csv(opt$data, check.names = FALSE)
+if (!"gene" %in% names(df)) stop("The 'gene' column was not found in ", opt$data)
+deseq_cols <- c("gene", "gene_symbol", "baseMean", "log2FoldChange", "lfcSE", "stat", "pvalue", "padj")
+sample_cols <- setdiff(names(df)[vapply(df, is.numeric, logical(1))], deseq_cols)
+
+# Restrict to (and order by) the samples in --design
+design <- NULL
+if (!is.null(opt$design)) {
+    design <- read.csv(opt$design, stringsAsFactors = FALSE)
+    stopifnot(all(c("sample", "condition") %in% names(design)))
+    # trim stray whitespace (e.g. "NIKS_pLXSB " from Excel) so names match the contrasts
+    design$sample <- trimws(design$sample)
+    design$condition <- trimws(design$condition)
+    missing_samples <- setdiff(design$sample, sample_cols)
+    if (length(missing_samples)) stop("Design samples not in --data: ", paste(missing_samples, collapse = ", "))
+    sample_cols <- design$sample
+}
+expr <- as.matrix(df[, sample_cols, drop = FALSE])
+
+# Gene IDs -> symbols: Ensembl IDs via org.Hs.eg.db, anything else kept as is.
+ids <- sub("\\.[0-9]+$", "", as.character(df$gene))
+symbols <- ids
+is_ens <- grepl("^ENSG[0-9]{11}$", ids)
+if (any(is_ens)) {
+    symbols[is_ens] <- AnnotationDbi::mapIds(org.Hs.eg.db,
+        keys = ids[is_ens], column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"
+    )
+    message(sprintf(
+        "[gsva] %d of %d Ensembl IDs mapped to symbols (unmapped dropped)",
+        sum(!is.na(symbols[is_ens])), sum(is_ens)
+    ))
+}
+keep <- !is.na(symbols) & symbols != ""
+expr <- expr[keep, , drop = FALSE]
+symbols <- symbols[keep]
+
+# Low-expression filter, then collapse duplicate symbols to the most expressed row
+expressed <- rowSums(expr > opt$min_count) >= opt$min_samples
+expr <- expr[expressed, , drop = FALSE]
+symbols <- symbols[expressed]
+ord <- order(rowMeans(expr), decreasing = TRUE)
+expr <- expr[ord, , drop = FALSE]
+symbols <- symbols[ord]
+expr <- expr[!duplicated(symbols), , drop = FALSE]
+rownames(expr) <- symbols[!duplicated(symbols)]
+message(sprintf(
+    "[gsva] %d genes x %d samples after filtering (count > %g in >= %d samples)",
+    nrow(expr), ncol(expr), opt$min_count, opt$min_samples
+))
+
+# ---- GSVA / ssGSEA ----------------------------------------------------------------
+if (opt$method == "gsva") {
+    # Normalized counts are not integers; round for the Poisson kernel.
+    param <- gsvaParam(round(expr), gene_sets,
+        minSize = opt$min_size, maxSize = opt$max_size, kcdf = "Poisson", tau = 1
+    )
+} else {
+    # log2 and centre each gene across samples, as in the original script
+    lexpr <- log2(expr + 1)
+    param <- ssgseaParam(lexpr - rowMeans(lexpr), gene_sets,
+        minSize = opt$min_size, maxSize = opt$max_size, alpha = 0.25
+    )
+}
+scores <- gsva(param, verbose = FALSE)
+message(sprintf("[gsva] scored %d gene sets", nrow(scores)))
+if (nrow(scores) == 0) stop("No gene sets between --min_size and --max_size genes after filtering")
+
+scores_out <- paste0(stem, "_scores.csv")
+write.csv(data.frame(gene_set = rownames(scores), scores, check.names = FALSE),
+    scores_out,
+    row.names = FALSE
+)
+message(sprintf("[gsva] wrote %s", scores_out))
+
+# ---- limma per contrast -------------------------------------------------------------
+contrast_res <- list()
+if (!is.null(opt$contrasts)) {
+    if (is.null(design)) stop("--contrasts needs --design")
+    contrasts <- read.csv(opt$contrasts, stringsAsFactors = FALSE)
+    stopifnot(all(c("treatment", "control") %in% names(contrasts)))
+    contrasts$treatment <- trimws(contrasts$treatment)
+    contrasts$control <- trimws(contrasts$control)
+    for (i in seq_len(nrow(contrasts))) {
+        trt <- contrasts$treatment[i]
+        ctl <- contrasts$control[i]
+        name <- paste0(trt, "_vs_", ctl)
+        trt_s <- design$sample[design$condition == trt]
+        ctl_s <- design$sample[design$condition == ctl]
+        if (length(trt_s) < 2 || length(ctl_s) < 2) {
+            message(sprintf("[gsva] skipping %s: needs >= 2 samples per group", name))
+            next
+        }
+        group <- factor(c(rep("control", length(ctl_s)), rep("treatment", length(trt_s))),
+            levels = c("control", "treatment")
+        )
+        fit <- eBayes(lmFit(scores[, c(ctl_s, trt_s)], model.matrix(~group)))
+        tt <- topTable(fit, coef = 2, adjust.method = "fdr", number = Inf) # logFC = treatment - control
+        contrast_res[[name]] <- tt
+        f <- paste0(stem, "_", name, ".csv")
+        write.csv(data.frame(gene_set = rownames(tt), tt), f, row.names = FALSE)
+        message(sprintf(
+            "[gsva] %s: %d gene sets with adj.P.Val < 0.05 -> %s",
+            name, sum(tt$adj.P.Val < 0.05), f
+        ))
+    }
+}
+
+# ---- Gene sets to plot ----------------------------------------------------------------
+if (!is.null(opt$filter)) {
+    show <- intersect(trimws(strsplit(opt$filter, ",")[[1]]), rownames(scores))
+    if (!length(show)) stop("None of the --filter gene sets were scored")
+} else if (length(contrast_res)) {
+    p_mat <- sapply(contrast_res, function(tt) tt[rownames(scores), "adj.P.Val"])
+    best_p <- setNames(apply(matrix(p_mat, nrow = nrow(scores)), 1, min, na.rm = TRUE), rownames(scores))
+    show <- names(sort(best_p))[seq_len(min(opt$top, length(best_p)))]
+} else {
+    v <- apply(scores, 1, var)
+    show <- names(sort(v, decreasing = TRUE))[seq_len(min(opt$top, length(v)))]
+}
+labels <- strtrim(gsub("_", " ", show), 70)
+message(sprintf("[gsva] plotting %d gene sets", length(show)))
+
+col_fun <- colorRamp2(c(opt$min, opt$mid, opt$max), c("blue", "white", "red"), space = "LUV")
+cluster_rows <- length(show) > 1
+save_heatmap <- function(ht, file, n_col, title = NULL) {
+    # extra height for long (rotated) column names such as contrast names
+    pdf(file, height = max(4, 0.16 * length(show) + 5), width = max(8, 0.3 * n_col + 8))
+    draw(ht,
+        column_title = title, heatmap_legend_side = "right", annotation_legend_side = "right",
+        padding = unit(c(8, 4, 4, 4), "mm")
+    )
+    dev.off()
+    message(sprintf("[gsva] wrote %s", file))
+}
+heatmap_args <- list(
+    cluster_rows = cluster_rows, cluster_columns = FALSE,
+    row_labels = labels, row_names_gp = gpar(fontsize = 7),
+    column_names_gp = gpar(fontsize = 8), row_names_max_width = unit(12, "cm")
 )
 
-# write to .png
-output_png_name <- gsub(".png", "_gsva_heatmap.png", output_png)
-png(output_png_name, width = 2400, height = 1600, res = 300)
-draw(heatmap, heatmap_legend_side = "right")
-dev.off()
+# Per-sample heatmap, annotated by condition
+top_anno <- NULL
+if (!is.null(design)) {
+    conds <- unique(design$condition)
+    pal <- setNames(hcl.colors(length(conds), "Dark 3"), conds)
+    top_anno <- HeatmapAnnotation(condition = design$condition, col = list(condition = pal))
+}
+save_heatmap(
+    do.call(Heatmap, c(
+        list(scores[show, , drop = FALSE], name = "Score", col = col_fun, top_annotation = top_anno),
+        heatmap_args
+    )),
+    paste0(stem, "_sample_heatmap.pdf"), ncol(scores)
+)
+
+# Mean score per condition
+if (!is.null(design)) {
+    avg <- sapply(unique(design$condition), function(cond) {
+        rowMeans(scores[show, design$sample[design$condition == cond], drop = FALSE])
+    })
+    avg <- matrix(avg, nrow = length(show), dimnames = list(show, unique(design$condition)))
+    save_heatmap(
+        do.call(Heatmap, c(list(avg, name = "Mean score", col = col_fun), heatmap_args)),
+        paste0(stem, "_condition_heatmap.pdf"), ncol(avg)
+    )
+}
+
+# limma logFC per contrast, starred by adjusted p-value
+if (length(contrast_res)) {
+    lfc <- sapply(contrast_res, function(tt) tt[show, "logFC"])
+    padj <- sapply(contrast_res, function(tt) tt[show, "adj.P.Val"])
+    lfc <- matrix(lfc, nrow = length(show), dimnames = list(show, names(contrast_res)))
+    padj <- matrix(padj, nrow = length(show), dimnames = dimnames(lfc))
+    lim <- max(abs(lfc), na.rm = TRUE)
+    stars <- function(j, i, x, y, width, height, fill) {
+        p <- padj[i, j]
+        s <- if (is.na(p)) "" else if (p < 0.01) "**" else if (p < 0.05) "*" else ""
+        if (nzchar(s)) grid.text(s, x, y, gp = gpar(fontsize = 9))
+    }
+    save_heatmap(
+        do.call(Heatmap, c(
+            list(lfc,
+                name = "logFC",
+                col = colorRamp2(c(-lim, 0, lim), c("blue", "white", "red"), space = "LUV"),
+                cell_fun = stars
+            ),
+            heatmap_args
+        )),
+        paste0(stem, "_contrast_heatmap.pdf"), ncol(lfc),
+        title = "limma logFC of GSVA scores (* padj < 0.05, ** padj < 0.01)"
+    )
+}

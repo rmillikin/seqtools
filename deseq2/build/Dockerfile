@@ -50,6 +50,8 @@ pkgs <- c('DESeq2', 'AnnotationDbi', 'org.Hs.eg.db', 'gprofiler2', 'GSVA', 'limm
           'rrvgo', 'GO.db', 'org.Dr.eg.db', 'org.Ss.eg.db'); \
 missing <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]; \
 if (length(missing) > 0) stop('Missing required packages: ', paste(missing, collapse = ', '))"
+RUN R -e "BiocManager::install(c('DESeq2', 'AnnotationDbi', 'org.Hs.eg.db', 'gprofiler2', 'GSVA', 'GSEABase', 'limma', 'apeglm'))"
+RUN R -e "install.packages('ashr', repos='https://cloud.r-project.org')"
 
 # Copy the data from ./src to /src in the image
 RUN rm -rf ./src/

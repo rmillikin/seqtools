@@ -512,9 +512,9 @@ def _plot_gsva(deseq_result_path: str, gmt_path: str, output_file_path: str, gen
     this_dir_path = os.path.dirname(os.path.realpath(__file__))
 
     if geneset_filter:
-        os.system(f'Rscript {this_dir_path}/gsva.R --data {deseq_result_path} --gene_set {gmt_path} --output {output_file_path} --filter {",".join(geneset_filter)}')
+        os.system(f'Rscript {this_dir_path}/gsva.R --data {deseq_result_path} --gene_set {gmt_path} --out {output_file_path} --filter {",".join(geneset_filter)}')
     else:
-        os.system(f'Rscript {this_dir_path}/gsva.R --data {deseq_result_path} --gene_set {gmt_path} --output {output_file_path}')
+        os.system(f'Rscript {this_dir_path}/gsva.R --data {deseq_result_path} --gene_set {gmt_path} --out {output_file_path}')
 
 if __name__ == '__main__':
     main()
