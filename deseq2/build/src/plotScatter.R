@@ -1,6 +1,7 @@
 # Load required libraries
 suppressPackageStartupMessages(library("ggplot2"))
 suppressPackageStartupMessages(library("optparse"))
+source(file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])), "run_info.R"))
 
 # Define command-line options
 option_list <- list(
@@ -20,6 +21,8 @@ opt <- parse_args(opt_parser)
 if (is.null(opt$data)) {
   stop("The data file must be provided using the --data flag")
 }
+run_prefix <- tools::file_path_sans_ext(opt$output)
+write_parameters(opt, paste0(run_prefix, "_parameters.csv"))
 
 # Check if the file exists and is a CSV file
 check_csv_file <- function(file_path) {
@@ -78,3 +81,4 @@ scatter_plot <- ggplot(data, aes(x = x, y = y)) +
 # Save the plot to a file
 ggsave(filename = opt$output, plot = scatter_plot, width = 8, height = 8, dpi = 300)
 
+write_session_info(paste0(run_prefix, "_sessionInfo.txt"))
