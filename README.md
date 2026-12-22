@@ -57,12 +57,15 @@ Example files are in `deseq2/example_data/`.
 source run_deseq.sh
 ```
 
-#### Downstream scripts in Docker (`stewartlab/deseq2:v3`)
-The `stewartlab/deseq2:latest` image above only has the packages for `deseq2.r`. `Dockerfile.v3` builds on that image (pinned by digest, so nothing is reinstalled from scratch) and adds everything the downstream scripts need, including decoupleR for `decoupler.R`, plus the current scripts. The original `Dockerfile` is unchanged. Build from `deseq2/build/`:
+#### Downstream scripts in Docker
+`stewartlab/deseq2:v3`, which `:latest` also points to, has the packages for **every** script in `src/`, not just `deseq2.r`. The entrypoint is still `deseq2.r`, so it works as a drop-in for `run_deseq.sh`.
+
+It is built by `Dockerfile.v3`, which adds the downstream packages on top of the earlier minimal image (pinned by digest, so nothing is reinstalled from scratch and a later push of `:latest` does not change the build). The original `Dockerfile`, which builds that minimal image from scratch, is unchanged. Rebuild from `deseq2/build/`:
 ```
 docker build -f Dockerfile.v3 -t stewartlab/deseq2:v3 .
+docker tag stewartlab/deseq2:v3 stewartlab/deseq2:latest     # if it should become the default
 ```
-The entrypoint is still `deseq2.r`, so `stewartlab/deseq2:v3` works as a drop-in for `run_deseq.sh`. Run any other script by overriding the entrypoint, e.g.:
+Run a script other than `deseq2.r` by overriding the entrypoint, e.g.:
 ```
 docker run --rm -v /path/to/project:/mnt/data --entrypoint Rscript stewartlab/deseq2:v3 \
     /src/decoupler.R --deseq /mnt/data/01.DEseq2 --networks collectri \
@@ -211,7 +214,7 @@ Infers transcription factor (or any gene-set) activity for each DESeq2 contrast 
 
 How it scores: for each contrast and each source (a TF or regulon), a univariate linear model (ULM) is fit across all genes, `gene statistic ~ weight of the gene in the source's targets`. Weights are +1 (activated target), -1 (repressed target) or 0 (not a target). The activity score is the t-value of the slope. Positive means the targets move the way the network predicts (activated targets up, repressed targets down) in the first group of the contrast vs the second. P-values are BH-adjusted within each network and contrast.
 
-Run it in the `stewartlab/deseq2:v3` Docker image (see [above](#downstream-scripts-in-docker-stewartlabdeseq2v3)) or in the `decoupler` conda environment (see [Requirements](#requirements-without-docker)):
+Run it in the `stewartlab/deseq2:v3` Docker image (see [above](#downstream-scripts-in-docker)) or in the `decoupler` conda environment (see [Requirements](#requirements-without-docker)):
 ```
 conda activate decoupler
 Rscript decoupler.R --deseq results/01.DEseq2 --pattern "_vs_.*\.csv$" \
